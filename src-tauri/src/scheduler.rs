@@ -588,6 +588,11 @@ async fn execute(
         threshold: cfg.chunk_threshold.max(1000),
         chunk_size: cfg.chunk_size.max(500),
         max_file_bytes: cfg.max_file_mb.saturating_mul(1024 * 1024),
+        validation_schemas: cfg
+            .templates
+            .iter()
+            .map(|template| (template.id.clone(), template.validation_schema.clone()))
+            .collect(),
     };
     let (dir, rules, work, app2, task, flag) = (
         PathBuf::from(&job.config.directory),
@@ -621,7 +626,8 @@ async fn execute(
     .await
     .map_err(|e| format!("扫描线程异常：{e}"))??;
     check_cancel(cancel)?;
-    if entries.is_empty() {
+    let no_entries = entries.is_empty();
+    if no_entries && !job.config.only_changed {
         return Ok(Completion {
             state: "no_matches",
             message: "扫描完成，没有命中评审模块的文件。".into(),
@@ -661,6 +667,11 @@ async fn execute(
     .map_err(|e| e.to_string())??;
     let mut failures = Vec::new();
     let mut files = Vec::new();
+    let current_paths = entries
+        .iter()
+        .filter(|entry| entry.matched)
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>();
     for entry in &entries {
         if let Some(error) = &entry.parse_error {
             failures.push(FileResult {
@@ -669,6 +680,9 @@ async fn execute(
                 template_id: entry.template_id.clone().unwrap_or_default(),
                 verdict: "失败".into(),
                 error: Some(error.clone()),
+                source_hash: entry.source_hash.clone(),
+                local_validation_issues: entry.validation_issues.clone(),
+                change_status: entry.change_status.clone(),
                 ..Default::default()
             });
         } else {
@@ -681,6 +695,9 @@ async fn execute(
                 template_id: entry.template_id.clone().unwrap_or_default(),
                 template_content: String::new(),
                 output_format: "standard".into(),
+                source_hash: entry.source_hash.clone(),
+                local_validation_issues: entry.validation_issues.clone(),
+                change_status: entry.change_status.clone(),
             });
         }
     }
@@ -731,7 +748,14 @@ async fn execute(
         granularity: "per_file".into(),
         output_format: cfg.output_format.clone(),
         retry_count: cfg.retry_count,
+        source_type: "scheduled".into(),
+        source_ref: job.config.directory.clone(),
+        current_paths,
+        rule_set_id: rule_set.id.clone(),
+        incremental: job.config.only_changed,
+        review_signature: String::new(),
     };
+    request.review_signature = config::review_signature(&cfg, &request)?;
     if !request.files.is_empty() {
         cfg.prepare_review(&mut request)?;
     }
@@ -748,29 +772,29 @@ async fn execute(
         run.total = Some(request.files.len() + failures.len());
         run.current.clear();
     });
-    let review = if request.files.is_empty() {
-        commands::ReviewSummary {
-            task_id: task_id.into(),
-            results: Vec::new(),
-            pass: 0,
-            conditional: 0,
-            block: 0,
-            fail: 0,
-            cancelled: false,
-        }
-    } else {
-        commands::run_review_inner(app, &state, &request, task_id, cancel).await?
-    };
+    let review = commands::run_review_inner(app, &state, &request, task_id, cancel).await?;
     failures.extend(review.results);
     let task = history_summary(task_id, &job.config.directory, &failures);
-    let (db, task2, rules, templates) = (
+    let (db, task2, rules, templates, review_signature, complete, diff) = (
         state.db_path.clone(),
         task.clone(),
         rule_set,
         cfg.templates.clone(),
+        review.review_signature.clone(),
+        review.complete,
+        review.diff.clone(),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        store::save_task(&db, &task2, &failures, &rules, &templates)
+        store::save_task_with_metadata(
+            &db,
+            &task2,
+            &failures,
+            &rules,
+            &templates,
+            &review_signature,
+            complete,
+            diff.as_ref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -787,10 +811,23 @@ async fn execute(
     }
     Ok(Completion {
         state: if task.fail > 0 { "failed" } else { "succeeded" },
-        message: format!(
-            "评审完成：{} 个文件，{} 通过，{} 有条件通过，{} 阻断，{} 执行失败。",
-            task.total_files, task.pass, task.conditional, task.block, task.fail
-        ),
+        message: if no_entries && review.diff.is_some() {
+            format!(
+                "目录变更对比完成，移出评审范围的文件：{}。",
+                review
+                    .diff
+                    .as_ref()
+                    .map(|diff| diff.deleted_paths.len())
+                    .unwrap_or(0)
+            )
+        } else if no_entries {
+            "扫描完成，没有命中评审模块的文件，也没有可用的上次成功评审基线。".into()
+        } else {
+            format!(
+                "评审完成：{} 个文件，{} 通过，{} 有条件通过，{} 阻断，{} 执行失败。",
+                task.total_files, task.pass, task.conditional, task.block, task.fail
+            )
+        },
         fingerprint: (task.fail == 0).then_some(signature).flatten(),
     })
 }

@@ -39,7 +39,23 @@ const OUTPUT_FORMAT_LABEL: Record<OutputFormat, string> = {
   json: "JSON",
 };
 
-function recomputeSummary(taskId: string, results: FileResult[], cancelled: boolean): ReviewSummary {
+function changeStatusLabel(status: string) {
+  switch (status) {
+    case "added": return "新增";
+    case "modified": return "已修改";
+    case "unchanged": return "未变化（复用上次结果）";
+    default: return status;
+  }
+}
+
+function recomputeSummary(
+  taskId: string,
+  results: FileResult[],
+  cancelled: boolean,
+  expectedPaths: string[],
+  reviewSignature: string,
+  diff: ReviewSummary["diff"],
+): ReviewSummary {
   let pass = 0;
   let conditional = 0;
   let block = 0;
@@ -51,7 +67,20 @@ function recomputeSummary(taskId: string, results: FileResult[], cancelled: bool
     else if (r.verdict === "阻断") block += 1;
     else fail += 1;
   }
-  return { task_id: taskId, results, pass, conditional, block, fail, cancelled };
+  const actual = new Set(results.map((result) => result.file.replace(/\\/g, "/")));
+  const expected = new Set(expectedPaths.map((path) => path.replace(/\\/g, "/")));
+  return {
+    task_id: taskId,
+    results,
+    pass,
+    conditional,
+    block,
+    fail,
+    cancelled,
+    complete: !cancelled && fail === 0 && expected.size > 0 && expected.size === actual.size && [...expected].every((path) => actual.has(path)),
+    review_signature: reviewSignature,
+    diff,
+  };
 }
 
 type View = "task" | "history" | "templates" | "settings" | "schedules";
@@ -122,6 +151,7 @@ export default function App() {
   const [progress, setProgress] = useState<Record<number, { file: string; phase: string; text: string }>>({});
   const [results, setResults] = useState<FileResult[]>([]);
   const [summary, setSummary] = useState<ReviewSummary | null>(null);
+  const [incrementalReview, setIncrementalReview] = useState(true);
   const [detail, setDetail] = useState<FileResult | null>(null);
   const [summaries, setSummaries] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState("");
@@ -402,9 +432,12 @@ export default function App() {
       template_id: moduleTemplate(e.system)?.id ?? "",
       template_content: moduleTemplate(e.system)?.content ?? "",
       output_format: moduleTemplate(e.system)?.output_format ?? "standard",
+      source_hash: e.source_hash,
+      local_validation_issues: e.validation_issues,
+      change_status: e.change_status,
     }));
 
-  const runRequest = async (files: ReviewFileInput[]) => {
+  const runRequest = async (files: ReviewFileInput[], useIncremental = false) => {
     if (!scan || !appConfig) throw new Error("任务未就绪");
     if (activeSchedule) throw new Error("定时任务正在运行，请等待完成或到定时任务页面取消。");
     if (appConfig.granularity === "single" && new Set(files.map((f) => f.system)).size > 1) {
@@ -428,11 +461,18 @@ export default function App() {
       granularity: appConfig.granularity,
       output_format: appConfig.output_format,
       retry_count: appConfig.retry_count,
+      source_type: scan.source_type,
+      source_ref: scan.source_ref,
+      current_paths: scan.entries.filter((entry) => entry.matched).map((entry) => entry.path),
+      rule_set_id: scan.rule_set.id,
+      incremental: useIncremental,
+      review_signature: "",
     });
   };
 
   const persistTask = async (summary: ReviewSummary) => {
     if (!scan || !ruleSet) return;
+    if (summary.results.length === 0 && !summary.diff) return;
     await api.saveTask({
       sourceType: scan.source_type,
       sourceRef: scan.source_ref,
@@ -470,7 +510,11 @@ export default function App() {
     setConfirmOpen(false);
     if (!scan || !appConfig || !ruleSet) return;
     const files = buildFileInput(selectedEntries);
-    if (files.length === 0) {
+    const deletionOnlyComparison = scan.source_type === "dir"
+      && appConfig.granularity === "per_file"
+      && incrementalReview
+      && scan.matched_files === 0;
+    if (files.length === 0 && !deletionOnlyComparison) {
       toast("没有待分析的文件");
       return;
     }
@@ -481,12 +525,23 @@ export default function App() {
     setSummaries({});
     setProgress({});
     try {
-      const result = await runRequest(files);
+      const allMatchedSelected = selectedEntries.length === scan.entries.filter((entry) => entry.matched).length;
+      const useIncremental = incrementalReview
+        && scan.source_type === "dir"
+        && appConfig.granularity === "per_file"
+        && allMatchedSelected;
+      const result = await runRequest(files, useIncremental);
       setSummary(result);
       setResults(result.results);
       setReviewStage("正在保存结果…");
       await persistTask(result);
-      toast(result.cancelled ? "已取消，部分结果已保存" : "评审完成，已保存到本机历史");
+      toast(result.cancelled
+        ? "已取消，部分结果已保存"
+        : result.results.length === 0 && result.diff
+          ? "目录变更对比完成，已保存到本机历史"
+          : result.results.length === 0
+            ? "没有找到可用的上次成功评审基线"
+            : "评审完成，已保存到本机历史");
       await autoSummarize(result.results);
     } catch (e) {
       toast(String(e));
@@ -517,7 +572,14 @@ export default function App() {
         if (idx >= 0) merged[idx] = r;
         else merged.push(r);
       }
-      const next = recomputeSummary(scan.task_id, merged, result.cancelled);
+      const next = recomputeSummary(
+        scan.task_id,
+        merged,
+        result.cancelled,
+        scan.entries.filter((entry) => entry.matched).map((entry) => entry.path),
+        result.review_signature || summary?.review_signature || "",
+        result.diff ?? summary?.diff ?? null,
+      );
       setResults(merged);
       setSummary(next);
       await persistTask(next);
@@ -540,7 +602,7 @@ export default function App() {
     list
       .map(
         (r) =>
-          `## ${r.file}\n\n- 模块：${systemName(r.system)}\n- 结论：${r.verdict}\n\n### 依据\n${r.basis
+          `## ${r.file}\n\n- 模块：${systemName(r.system)}\n- 结论：${r.verdict}${r.change_status ? `\n- 版本变化：${changeStatusLabel(r.change_status)}` : ""}\n\n${r.local_validation_issues.length ? `### 本机 JSON 结构校验\n${r.local_validation_issues.map((issue) => `- ${issue}`).join("\n")}\n\n` : ""}### 依据\n${r.basis
             .map((b) => `- ${b}`)
             .join("\n")}\n\n### 风险\n${r.risks.map((b) => `- ${b}`).join("\n")}\n\n### 整改项\n${r.remediations
             .map((b) => `- ${b}`)
@@ -554,7 +616,8 @@ export default function App() {
         (r) =>
           `<section><h2>${escapeHtml(r.file)}</h2><p class="meta">${escapeHtml(systemName(r.system))} · <b class="${verdictClass(
             r.verdict
-          )}">${r.verdict}</b>${r.chunks > 1 ? ` · ${r.chunks} 块合并` : ""}</p>
+          )}">${r.verdict}</b>${r.chunks > 1 ? ` · ${r.chunks} 块合并` : ""}${r.change_status ? ` · ${escapeHtml(changeStatusLabel(r.change_status))}` : ""}</p>
+           ${r.local_validation_issues.length ? `<h3>本机 JSON 结构校验</h3><ul>${r.local_validation_issues.map((issue) => `<li>${escapeHtml(issue)}</li>`).join("")}</ul>` : ""}
            <h3>依据</h3><ul>${r.basis.map((b) => `<li>${escapeHtml(b)}</li>`).join("") || "<li>无</li>"}</ul>
            <h3>风险</h3><ul>${r.risks.map((b) => `<li>${escapeHtml(b)}</li>`).join("") || "<li>无</li>"}</ul>
            <h3>整改项</h3><ul>${r.remediations.map((b) => `<li>${escapeHtml(b)}</li>`).join("") || "<li>无</li>"}</ul>
@@ -993,13 +1056,16 @@ export default function App() {
                             </td>
                             <td>
                               {e.matched ? (
-                                e.parse_status === "error" ? (
-                                  <span className="verdict fail">解析失败</span>
-                                ) : e.chunks > 1 ? (
-                                  <span className="verdict conditional">{e.chunks} 块</span>
-                                ) : (
-                                  "1 块"
-                                )
+                                <>
+                                  {e.parse_status === "error" ? (
+                                    <span className="verdict fail">解析失败</span>
+                                  ) : e.chunks > 1 ? (
+                                    <span className="verdict conditional">{e.chunks} 块</span>
+                                  ) : (
+                                    "1 块"
+                                  )}
+                                  {e.validation_issues.length > 0 && <div><span className="verdict conditional" title={e.validation_issues.join("\n")}>结构问题 {e.validation_issues.length}</span></div>}
+                                </>
                               ) : (
                                 "—"
                               )}
@@ -1010,7 +1076,7 @@ export default function App() {
                                   className="link"
                                   onClick={() =>
                                     setPreview(
-                                      `${e.name} · ${systemName(e.system)}\n${"─".repeat(40)}\n${e.preview || e.parse_error || "（无预览）"}`
+                                      `${e.name} · ${systemName(e.system)}\n${"─".repeat(40)}\n${e.validation_issues.length ? `本机 JSON 结构校验：\n${e.validation_issues.map((issue) => `• ${issue}`).join("\n")}\n${"─".repeat(40)}\n` : ""}${e.preview || e.parse_error || "（无预览）"}`
                                     )
                                   }
                                 >
@@ -1098,6 +1164,20 @@ export default function App() {
                       ? "将同一模块内的所选文件合并评审，核对文件间的一致性。"
                       : `将分析 ${selectedEntries.length} 个文件${appConfig.granularity === "per_file_system" ? "，并按模块自动生成汇总" : ""}；失败单文件自动隔离并计入失败，不影响其他文件。`}
                   </p>
+                  {scan?.source_type === "dir" && appConfig.granularity === "per_file" && (() => {
+                    const matchedCount = (scan?.entries ?? []).filter((entry) => entry.matched).length;
+                    const allMatchedSelected = selectedEntries.length === matchedCount;
+                    return <div className="field" style={{ marginTop: 8 }}>
+                      <label style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                        <input type="checkbox" checked={incrementalReview} disabled={!allMatchedSelected}
+                          onChange={(event) => setIncrementalReview(event.target.checked)} />
+                        仅重新评审有变化的文件
+                      </label>
+                      <small>{allMatchedSelected
+                        ? "会和同目录、同评审条件下最近一次完整成功的评审比较；未变化文件复用原结果，新增、修改文件重新评审，并列出已删除文件。首次运行或条件变化时会完整评审。"
+                        : `需选中全部命中文件才能安全比较；当前选择 ${selectedEntries.length} / ${matchedCount} 个。`}</small>
+                    </div>;
+                  })()}
                   {mixedModuleMerge && <p className="error-text" role="alert">所选文件属于多个模块，请改为逐文件评审，或返回清单只选择同一模块的文件。</p>}
                   <div className="step-foot">
                     <button className="btn" onClick={() => setStep(2)}>
@@ -1109,7 +1189,7 @@ export default function App() {
                         取消评审
                       </button>
                     ) : (
-                      <button className="btn btn-primary btn-lg" onClick={() => setConfirmOpen(true)} disabled={selectedEntries.length === 0 || mixedModuleMerge}>
+                      <button className="btn btn-primary btn-lg" onClick={() => setConfirmOpen(true)} disabled={(selectedEntries.length === 0 && !(scan?.source_type === "dir" && scan.matched_files === 0 && incrementalReview && appConfig.granularity === "per_file")) || mixedModuleMerge}>
                         开始评审
                       </button>
                     )}
@@ -1152,6 +1232,14 @@ export default function App() {
                         <small>失败</small>
                       </div>
                     </div>
+                    {summary && scan?.source_type === "dir" && <div className="detail-body" role="status" style={{ borderTop: "1px solid var(--line)", marginTop: 14 }}>
+                      {summary.diff ? <>
+                        <strong>相对上次成功评审：</strong>新增 {summary.diff.added}、修改 {summary.diff.modified}、未变化复用 {summary.diff.unchanged}、删除 {summary.diff.deleted_paths.length} 个文件。
+                        {summary.diff.deleted_paths.length > 0 && <details style={{ marginTop: 8 }}><summary>查看已删除文件</summary><ul>{summary.diff.deleted_paths.map((path) => <li key={path}>{path}</li>)}</ul></details>}
+                      </> : summary.complete
+                        ? "本轮已完整评审并保存，可作为后续增量比较基线。"
+                        : "本轮没有覆盖全部命中文件或存在失败项，不会作为增量比较基线。"}
+                    </div>}
                   </div>
                 </div>
 
@@ -1186,6 +1274,8 @@ export default function App() {
                                   <td>
                                     <span className="fname">{r.file}</span>
                                     {r.chunks > 1 && <span className="tag"> {r.chunks} 块合并</span>}
+                                    {r.change_status && <span className="tag">{changeStatusLabel(r.change_status)}</span>}
+                                    {r.local_validation_issues.length > 0 && <span className="tag" title={r.local_validation_issues.join("\n")}>本机结构校验 {r.local_validation_issues.length} 项</span>}
                                   </td>
                                   <td>
                                     <span className={`verdict ${verdictClass(r.verdict)}`}>{r.verdict}</span>
@@ -1248,6 +1338,11 @@ export default function App() {
                             <span className="k">结论：</span>
                             {detail.verdict}
                           </p>
+                          {detail.change_status && <p><span className="k">版本变化：</span>{detail.change_status === "unchanged" ? "未变化，复用上次成功评审结果" : changeStatusLabel(detail.change_status)}</p>}
+                          {detail.local_validation_issues.length > 0 && <>
+                            <p><span className="k">本机 JSON 结构校验：</span></p>
+                            <ul>{detail.local_validation_issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>
+                          </>}
                           <p>
                             <span className="k">依据：</span>
                           </p>
@@ -1407,6 +1502,10 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                {historyDetail.diff && <div className="panel-body">
+                  <strong>相对上次成功评审：</strong>新增 {historyDetail.diff.added}、修改 {historyDetail.diff.modified}、未变化复用 {historyDetail.diff.unchanged}、删除 {historyDetail.diff.deleted_paths.length} 个文件。
+                  {historyDetail.diff.deleted_paths.length > 0 && <details style={{ marginTop: 8 }}><summary>查看已删除文件</summary><ul>{historyDetail.diff.deleted_paths.map((path) => <li key={path}>{path}</li>)}</ul></details>}
+                </div>}
                 <table className="data">
                   <thead>
                     <tr>
@@ -1544,7 +1643,9 @@ export default function App() {
             </div>
             <div className="modal-body">
               <p className="muted" style={{ marginTop: 0 }}>
-                即将把所选文件内容发送至下列模型服务进行评审，请确认。
+                {selectedEntries.length === 0
+                  ? "目录当前没有命中文件，将尝试与上次完整评审对比删除项；本轮不会发送文件内容给模型。"
+                  : "即将把所选文件内容发送至下列模型服务进行评审，请确认。"}
               </p>
               <table className="data">
                 <tbody>
@@ -1572,14 +1673,14 @@ export default function App() {
                   </tr>
                 </tbody>
               </table>
-              {!hasKey && <p className="error-text">尚未配置 API Key，请先到「模型与运行」设置。</p>}
+              {!hasKey && !(scan.source_type === "dir" && scan.matched_files === 0 && incrementalReview && appConfig.granularity === "per_file") && <p className="error-text">尚未配置 API Key，请先到「模型与运行」设置。</p>}
             </div>
             <div className="modal-foot">
               <button className="btn" onClick={() => setConfirmOpen(false)}>
                 取消
               </button>
               <span className="spacer" />
-              <button className="btn btn-primary" onClick={confirmAndStart} disabled={!hasKey}>
+              <button className="btn btn-primary" onClick={confirmAndStart} disabled={!hasKey && !(scan.source_type === "dir" && scan.matched_files === 0 && incrementalReview && appConfig.granularity === "per_file")}>
                 确认并开始
               </button>
             </div>

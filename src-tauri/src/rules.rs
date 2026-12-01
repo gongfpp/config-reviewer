@@ -42,6 +42,7 @@ pub fn default_templates() -> Vec<Template> {
             output_format: "standard".into(),
             builtin: true,
             overridden: false,
+            validation_schema: String::new(),
         },
         Template {
             id: "tpl-nebula".into(),
@@ -52,6 +53,7 @@ pub fn default_templates() -> Vec<Template> {
             output_format: "standard".into(),
             builtin: true,
             overridden: false,
+            validation_schema: String::new(),
         },
         Template {
             id: "tpl-apollo".into(),
@@ -62,6 +64,7 @@ pub fn default_templates() -> Vec<Template> {
             output_format: "standard".into(),
             builtin: true,
             overridden: false,
+            validation_schema: String::new(),
         },
         Template {
             id: "tpl-generic".into(),
@@ -72,6 +75,7 @@ pub fn default_templates() -> Vec<Template> {
             output_format: "standard".into(),
             builtin: true,
             overridden: false,
+            validation_schema: String::new(),
         },
     ]
 }

@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::{RuleSet, SystemType, Template};
 use crate::rules;
@@ -217,11 +218,22 @@ impl AppConfig {
                 &template.content,
                 &template.input_instructions,
                 &template.output_instructions,
+                &template.validation_schema,
             ]
             .iter()
             .any(|s| s.len() > 200_000)
             {
                 return Err(format!("评审规范「{}」内容过长", template.name));
+            }
+            if !template.validation_schema.trim().is_empty() {
+                crate::validation::validate_schema(&template.validation_schema).map_err(
+                    |error| {
+                        format!(
+                            "评审规范「{}」的本机 JSON Schema 无效：{error}",
+                            template.name
+                        )
+                    },
+                )?;
             }
         }
         let mut module_ids = std::collections::HashSet::new();
@@ -259,7 +271,11 @@ impl AppConfig {
 
     /// 启动前重新读取模块规范，旧清单或调用方不能携带过期/自定义模板覆盖配置。
     pub fn prepare_review(&self, request: &mut crate::model::ReviewRequest) -> Result<(), String> {
-        if request.files.is_empty() {
+        let deletion_only_comparison = request.incremental
+            && request.granularity == "per_file"
+            && matches!(request.source_type.as_str(), "dir" | "scheduled")
+            && request.current_paths.is_empty();
+        if request.files.is_empty() && !deletion_only_comparison {
             return Err("请先选择待评审文件".into());
         }
         for file in &mut request.files {
@@ -295,12 +311,14 @@ fn merge_templates(defaults: Vec<Template>, stored: Vec<Template>) -> Vec<Templa
     let mut result = Vec::new();
     for mut def in defaults {
         if let Some(saved) = stored.iter().find(|t| t.id == def.id) {
-            def.overridden = saved.content != def.content;
+            def.overridden =
+                saved.content != def.content || saved.validation_schema != def.validation_schema;
             def.name = saved.name.clone();
             def.content = saved.content.clone();
             def.input_instructions = saved.input_instructions.clone();
             def.output_instructions = saved.output_instructions.clone();
             def.output_format = saved.output_format.clone();
+            def.validation_schema = saved.validation_schema.clone();
         }
         result.push(def);
     }
@@ -310,6 +328,34 @@ fn merge_templates(defaults: Vec<Template>, stored: Vec<Template>) -> Vec<Templa
         }
     }
     result
+}
+
+/// Stable signature for determining whether a previous result used the same
+/// review criteria. Secrets and operational settings that do not change the
+/// interpretation are deliberately excluded.
+pub fn review_signature(
+    config: &AppConfig,
+    request: &crate::model::ReviewRequest,
+) -> Result<String, String> {
+    let rule_set = config
+        .rule_sets
+        .iter()
+        .find(|rule_set| rule_set.id == request.rule_set_id)
+        .ok_or_else(|| "评审方案已不存在，请重新扫描后再评审".to_string())?;
+    let criteria = serde_json::json!({
+        "signature_version": 1,
+        "rule_set": rule_set,
+        "systems": config.systems,
+        "templates": config.templates,
+        "base_url": request.cfg.base_url.trim_end_matches('/'),
+        "model": request.cfg.model,
+        "granularity": request.granularity,
+        "output_format": request.output_format,
+        "chunk_threshold": request.chunk_threshold,
+        "chunk_size": request.chunk_size,
+    });
+    let bytes = serde_json::to_vec(&criteria).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn merge_rule_sets(defaults: Vec<RuleSet>, stored: Vec<RuleSet>) -> Vec<RuleSet> {

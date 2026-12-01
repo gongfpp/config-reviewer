@@ -26,7 +26,7 @@ export default function ReviewModules({ config, defaults, activeRuleSetId, onRul
     change({ systems: [...config.systems, { id, name: "新评审模块", color: "#3a5a78", default_template_id: tplId }], templates: [...config.templates, {
       id: tplId, name: "新评审模块评审规范", content: "核对资料完整性、配置一致性、风险与回滚方案。未提供的资料标为待确认，不得自行假定。",
       input_instructions: "输入为文件解析后的正文或表格，保留文件名、行号和原文定位。", output_instructions: "结论应说明依据、风险及可执行的整改建议，并引用原文。",
-      output_format: "standard", builtin: false, overridden: false,
+      output_format: "standard", builtin: false, overridden: false, validation_schema: "",
     }] });
     setSelectedId(id);
   };
@@ -116,7 +116,14 @@ export default function ReviewModules({ config, defaults, activeRuleSetId, onRul
                 <details className="module-advanced" key={`${selected.id}-output`}><summary>输出补充要求（可选）</summary>
                   <div className="field"><label htmlFor="module-output">输出补充要求</label><textarea id="module-output" value={template.output_instructions} placeholder="补充报告措辞、引用粒度和整改建议要求，遵循上方输出结构。" onChange={(e) => editTemplate({ output_instructions: e.target.value })} /></div>
                 </details>
-                {defaults?.templates.some((t) => t.id === template.id) && <button className="btn btn-sm" onClick={() => { const original = defaults.templates.find((t) => t.id === template.id)!; editTemplate({ content: original.content, input_instructions: original.input_instructions, output_instructions: original.output_instructions, output_format: original.output_format }); }}>恢复内置规范</button>}
+                <details className="module-advanced" key={`${selected.id}-schema`}>
+                  <summary>本机 JSON 结构校验（可选）</summary>
+                  <p className="muted">仅对归入本模块的 JSON 文件运行 JSON Schema 校验；检查在本机完成，结果会单独列出，不替代模型评审。</p>
+                  <div className="field"><label htmlFor="module-validation-schema">JSON Schema</label>
+                    <textarea id="module-validation-schema" value={template.validation_schema} placeholder={'{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["name"]}'} onChange={(e) => editTemplate({ validation_schema: e.target.value })} />
+                  </div>
+                </details>
+                {defaults?.templates.some((t) => t.id === template.id) && <button className="btn btn-sm" onClick={() => { const original = defaults.templates.find((t) => t.id === template.id)!; editTemplate({ content: original.content, input_instructions: original.input_instructions, output_instructions: original.output_instructions, output_format: original.output_format, validation_schema: original.validation_schema }); }}>恢复内置规范</button>}
               </section>
             </> : <div className="empty">选择或新建一个模块。</div>}
           </div>
