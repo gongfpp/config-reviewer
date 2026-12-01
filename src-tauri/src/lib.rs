@@ -12,6 +12,7 @@ mod scan;
 mod scheduler;
 mod secrets;
 mod store;
+mod validation;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

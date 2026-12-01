@@ -45,6 +45,9 @@ pub struct Template {
     pub builtin: bool,
     #[serde(default)]
     pub overridden: bool,
+    /// 本机使用的 JSON Schema；空字符串表示不做结构校验。
+    #[serde(default)]
+    pub validation_schema: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,14 @@ pub struct ScanEntry {
     pub parse_error: Option<String>,
     pub preview: String,
     pub text_len: usize,
+    /// 原文件 SHA-256，仅保存摘要，不保存源正文。
+    #[serde(default)]
+    pub source_hash: String,
+    #[serde(default)]
+    pub validation_issues: Vec<String>,
+    /// added / modified / unchanged / 空字符串（没有可比较基线）。
+    #[serde(default)]
+    pub change_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +132,12 @@ pub struct FileResult {
     pub duration_ms: u64,
     pub raw: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub source_hash: String,
+    #[serde(default)]
+    pub local_validation_issues: Vec<String>,
+    #[serde(default)]
+    pub change_status: String,
 }
 
 /// 网关配置（API Key 仅内存/DPAPI，不进入历史与导出）。
@@ -172,6 +189,20 @@ pub struct ReviewRequest {
     /// 失败自动重试次数（不含首次）。
     #[serde(default = "default_retry")]
     pub retry_count: usize,
+    #[serde(default)]
+    pub source_type: String,
+    #[serde(default)]
+    pub source_ref: String,
+    /// Every matched path in the current scan, including parse failures.
+    #[serde(default)]
+    pub current_paths: Vec<String>,
+    #[serde(default)]
+    pub rule_set_id: String,
+    #[serde(default)]
+    pub incremental: bool,
+    /// Calculated by the backend from the active review configuration.
+    #[serde(default)]
+    pub review_signature: String,
 }
 
 fn default_threshold() -> usize {
@@ -201,6 +232,23 @@ pub struct ReviewFileInput {
     pub template_content: String,
     #[serde(default = "default_output_format")]
     pub output_format: String,
+    #[serde(default)]
+    pub source_hash: String,
+    #[serde(default)]
+    pub local_validation_issues: Vec<String>,
+    #[serde(default)]
+    pub change_status: String,
+}
+
+/// File-level delta against the latest complete review with matching criteria.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewDiff {
+    pub baseline_task_id: String,
+    pub baseline_created_at: i64,
+    pub added: usize,
+    pub modified: usize,
+    pub unchanged: usize,
+    pub deleted_paths: Vec<String>,
 }
 
 /// 分析进度事件负载。

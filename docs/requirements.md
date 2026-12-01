@@ -86,7 +86,7 @@
 | 压缩包 | `zip` |
 | Excel | `calamine` |
 | Word | DOC：`rwml`（仅正文和表格）；DOCX：`zip` + `quick-xml` 读 `word/document.xml` |
-| JSON | `serde_json` |
+| JSON | `serde_json` · 本机 JSON Schema 校验：`jsonschema` |
 | HTTP / 流式 | `reqwest`（`stream`）+ `tokio` + `eventsource-stream` |
 | 存储 | `rusqlite` |
 | 凭据 | `windows`（DPAPI）/ 或 `keyring` |
@@ -164,6 +164,8 @@
 - FR-15 结果回流工单/审批流。
 - FR-16 离线安装包 / 静默升级。
 - FR-17 深色主题。
+- FR-18 增量评审（已交付）：逐文件评审本地目录时，以同一目录、同一评审条件下最近一次完整成功的评审为基线；SHA-256 判定新增、修改、未变化和删除。未变化文件复用结果，新增和修改文件重新评审，删除项只记录差异。首次评审、旧历史缺少哈希、条件变化、上次未完整成功时执行完整评审；需选择全部命中文件，避免把部分选择误当成完整版本。
+- FR-19 本机 JSON Schema 校验（已交付）：评审模块可选填写 Schema；扫描时仅对归入模块的 JSON 文件进行本机校验，显示结构问题并随结果导出，不替代模型语义评审，也不请求外部 Schema。
 
 ### P2（远期）
 
@@ -220,7 +222,8 @@
 - `task_file`：id、task_id、path、name、type、size、system、rule_id、template_id、parse_status、chunk_count、analyze_status、verdict、result_text、citations_json、error、duration_ms。
 - `task_chunk`：id、file_id、index、char_count、status、result_text、error。
 - `system_summary`：id、task_id、system、summary_text、stats。
-- `template`：id、name、content、input_instructions、output_instructions、output_format、builtin、overridden。每个评审模块唯一拥有一份规范。
+- `template`：id、name、content、input_instructions、output_instructions、output_format、validation_schema、builtin、overridden。每个评审模块唯一拥有一份规范。
+- `task_file` 内容哈希用于目录增量比较；`review_metadata` 保存评审条件签名、目录标识、完整成功状态与差异摘要，不保存源文件正文。兼容历史任务但历史任务没有哈希时不可作为增量基线。
 - 配置 schema_version=2；旧字段 system/template_id 保留用于历史兼容，规则 template_id 由模块派生。
 - `rule_set` / `rule`：id、name、pattern、system、template_id、enabled。
 - `settings`：base_url、model、allow_http、concurrency、timeout、max_file_size、chunk_threshold、chunk_size、retry_count、history_retention。

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::model::RuleSet;
@@ -15,6 +17,7 @@ pub struct ScanOptions {
     pub threshold: usize,
     pub chunk_size: usize,
     pub max_file_bytes: u64,
+    pub validation_schemas: HashMap<String, String>,
 }
 
 /// 发现阶段尚不知道总数，解析阶段按实际文件数报告进度。
@@ -108,6 +111,7 @@ pub fn scan_directory_with_progress(
             &mut candidates,
             progress,
             observer,
+            true,
         )?;
     }
     parse_candidates(candidates, rule_set, opts, progress, observer)
@@ -162,6 +166,7 @@ pub fn scan_uploads_with_progress(
             &mut candidates,
             progress,
             observer,
+            false,
         )?;
         if kind_for(ext_of(&path)) != "zip"
             && candidates.len() > start
@@ -189,6 +194,7 @@ fn discover(
     candidates: &mut Vec<Candidate>,
     progress: &mut ScanProgress,
     observer: &mut Observer<'_>,
+    stable_display: bool,
 ) -> Result<(), String> {
     progress.phase = "discover".into();
     progress.extract_processed = 0;
@@ -215,11 +221,16 @@ fn discover(
                 observer(progress)
             },
         )?;
-        for (abs, rel) in extracted {
+        for (abs, inner_rel) in extracted {
+            let display = if stable_display {
+                format!("{rel}/{inner_rel}")
+            } else {
+                format!("{namespace}/{inner_rel}")
+            };
             candidates.push(Candidate {
-                display: format!("{namespace}/{rel}"),
+                display,
                 abs,
-                rel,
+                rel: inner_rel,
             });
         }
     } else {
@@ -243,11 +254,18 @@ fn parse_candidates(
     progress.phase = "parse".into();
     progress.total = Some(candidates.len());
     let mut entries = Vec::new();
+    let mut schema_cache: HashMap<String, Result<jsonschema::Validator, String>> = HashMap::new();
     observer(progress)?;
     for candidate in candidates {
         progress.current = candidate.display.clone();
         observer(progress)?;
-        if let Some(mut entry) = build_entry(&candidate.abs, &candidate.rel, rule_set, opts) {
+        if let Some(mut entry) = build_entry(
+            &candidate.abs,
+            &candidate.rel,
+            rule_set,
+            opts,
+            &mut schema_cache,
+        ) {
             entry.path = candidate.display;
             if entry.matched {
                 progress.matched += 1;
@@ -368,7 +386,13 @@ fn is_git_metadata(path: &Path) -> bool {
     })
 }
 
-fn build_entry(abs: &Path, rel: &str, rule_set: &RuleSet, opts: &ScanOptions) -> Option<ScanEntry> {
+fn build_entry(
+    abs: &Path,
+    rel: &str,
+    rule_set: &RuleSet,
+    opts: &ScanOptions,
+    schema_cache: &mut HashMap<String, Result<jsonschema::Validator, String>>,
+) -> Option<ScanEntry> {
     let name = abs
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -393,6 +417,8 @@ fn build_entry(abs: &Path, rel: &str, rule_set: &RuleSet, opts: &ScanOptions) ->
     let mut preview = String::new();
     let mut text_len = 0usize;
     let mut chunks = 0usize;
+    let mut validation_issues = Vec::new();
+    let mut source_hash = String::new();
 
     if matched && size > opts.max_file_bytes {
         parse_status = "error".into();
@@ -407,6 +433,37 @@ fn build_entry(abs: &Path, rel: &str, rule_set: &RuleSet, opts: &ScanOptions) ->
                 text_len = parsed.text.chars().count();
                 chunks = parsed.chunks.len();
                 preview = parsed.preview;
+                if kind == "json" {
+                    if let Some(template_id) = template_id.as_deref() {
+                        if let Some(schema) = opts.validation_schemas.get(template_id) {
+                            if !schema.trim().is_empty() {
+                                let validator = schema_cache
+                                    .entry(template_id.to_string())
+                                    .or_insert_with(|| crate::validation::compile_schema(schema));
+                                validation_issues = match validator {
+                                    Ok(validator) => {
+                                        match crate::validation::validate_document(
+                                            validator,
+                                            &parsed.text,
+                                        ) {
+                                            Ok(issues) => issues,
+                                            Err(error) => vec![error],
+                                        }
+                                    }
+                                    Err(error) => vec![error.clone()],
+                                };
+                            }
+                        }
+                    }
+                }
+                source_hash = match hash_file(abs) {
+                    Ok(hash) => hash,
+                    Err(error) => {
+                        parse_status = "error".into();
+                        parse_error = Some(format!("无法生成版本比较摘要：{error}"));
+                        String::new()
+                    }
+                };
             }
             Err(err) => {
                 parse_status = "error".into();
@@ -433,7 +490,24 @@ fn build_entry(abs: &Path, rel: &str, rule_set: &RuleSet, opts: &ScanOptions) ->
         parse_error,
         preview,
         text_len,
+        source_hash,
+        validation_issues,
+        change_status: String::new(),
     })
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub fn ext_of(path: &Path) -> &str {

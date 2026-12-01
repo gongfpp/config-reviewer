@@ -14,6 +14,7 @@ export interface Template {
   output_format: OutputFormat;
   builtin: boolean;
   overridden: boolean;
+  validation_schema: string;
 }
 
 export interface Rule {
@@ -49,6 +50,9 @@ export interface ScanEntry {
   parse_error: string | null;
   preview: string;
   text_len: number;
+  source_hash: string;
+  validation_issues: string[];
+  change_status: string;
 }
 
 export interface ScanResult {
@@ -95,6 +99,9 @@ export interface FileResult {
   duration_ms: number;
   raw: string;
   error: string | null;
+  source_hash: string;
+  local_validation_issues: string[];
+  change_status: string;
 }
 
 export interface ReviewFileInput {
@@ -106,6 +113,9 @@ export interface ReviewFileInput {
   template_id: string;
   template_content: string;
   output_format: OutputFormat;
+  source_hash: string;
+  local_validation_issues: string[];
+  change_status: string;
 }
 
 export type Granularity = "per_file" | "per_file_system" | "single";
@@ -122,6 +132,12 @@ export interface ReviewRequest {
   granularity: Granularity;
   output_format: OutputFormat;
   retry_count: number;
+  source_type: string;
+  source_ref: string;
+  current_paths: string[];
+  rule_set_id: string;
+  incremental: boolean;
+  review_signature: string;
 }
 
 export interface ReviewProgress {
@@ -142,6 +158,18 @@ export interface ReviewSummary {
   block: number;
   fail: number;
   cancelled: boolean;
+  complete: boolean;
+  review_signature: string;
+  diff: ReviewDiff | null;
+}
+
+export interface ReviewDiff {
+  baseline_task_id: string;
+  baseline_created_at: number;
+  added: number;
+  modified: number;
+  unchanged: number;
+  deleted_paths: string[];
 }
 
 export interface TaskSummary {
@@ -162,6 +190,7 @@ export interface TaskDetail {
   files: FileResult[];
   rule_set: RuleSet | null;
   templates: Template[];
+  diff: ReviewDiff | null;
 }
 
 export interface Defaults {

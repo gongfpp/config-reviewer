@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{FileResult, RuleSet, Template};
+use crate::model::{FileResult, ReviewDiff, RuleSet, Template};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummary {
@@ -25,6 +25,8 @@ pub struct TaskDetail {
     pub files: Vec<FileResult>,
     pub rule_set: Option<RuleSet>,
     pub templates: Vec<Template>,
+    #[serde(default)]
+    pub diff: Option<ReviewDiff>,
 }
 
 fn open(db_path: &Path) -> Result<Connection, String> {
@@ -56,6 +58,13 @@ fn open(db_path: &Path) -> Result<Connection, String> {
             duration_ms INTEGER NOT NULL,
             created_at INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS review_metadata (
+            task_id TEXT PRIMARY KEY,
+            review_signature TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            complete INTEGER NOT NULL,
+            diff_json TEXT
+         );
          CREATE INDEX IF NOT EXISTS idx_task_files_task ON task_files(task_id);",
     )
     .map_err(|e| e.to_string())?;
@@ -63,6 +72,7 @@ fn open(db_path: &Path) -> Result<Connection, String> {
 }
 
 /// 保存成功任务（仅成功评审入库）。
+#[cfg(test)]
 pub fn save_task(
     db_path: &Path,
     summary: &TaskSummary,
@@ -70,12 +80,39 @@ pub fn save_task(
     rule_set: &RuleSet,
     templates: &[Template],
 ) -> Result<(), String> {
+    save_task_with_metadata(
+        db_path, summary, results, rule_set, templates, "", false, None,
+    )
+}
+
+pub fn save_task_with_metadata(
+    db_path: &Path,
+    summary: &TaskSummary,
+    results: &[FileResult],
+    rule_set: &RuleSet,
+    templates: &[Template],
+    review_signature: &str,
+    complete: bool,
+    diff: Option<&ReviewDiff>,
+) -> Result<(), String> {
     let mut conn = open(db_path)?;
     let conn = conn.transaction().map_err(|e| e.to_string())?;
     // 同一任务重复保存（如失败项重试）时先清理旧的明细，保证幂等。
     conn.execute(
         "DELETE FROM task_files WHERE task_id = ?1",
         params![summary.id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO review_metadata (task_id, review_signature, source_key, complete, diff_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            summary.id,
+            review_signature,
+            normalize_source_ref(&summary.source_ref),
+            complete as i64,
+            diff.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?,
+        ],
     )
     .map_err(|e| e.to_string())?;
     let systems = serde_json::to_string(&summary.systems).map_err(|e| e.to_string())?;
@@ -127,6 +164,64 @@ pub fn save_task(
     conn.commit().map_err(|e| e.to_string())
 }
 
+/// Return the latest complete directory review using identical criteria.
+/// Legacy history without source hashes is skipped and cannot be reused.
+pub fn find_latest_baseline(
+    db_path: &Path,
+    source_ref: &str,
+    review_signature: &str,
+) -> Result<Option<TaskDetail>, String> {
+    if review_signature.is_empty() {
+        return Ok(None);
+    }
+    let source_ref = normalize_source_ref(source_ref);
+    let conn = open(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.id FROM tasks t
+             JOIN review_metadata m ON m.task_id = t.id
+             WHERE m.complete = 1 AND m.review_signature = ?1 AND m.source_key = ?2
+               AND t.source_type IN ('dir', 'scheduled')
+             ORDER BY t.created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![review_signature, source_ref], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let ids = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+    drop(conn);
+    for id in ids {
+        if let Some(task) = get_task(db_path, &id)? {
+            if task.files.iter().all(|file| !file.source_hash.is_empty()) {
+                return Ok(Some(task));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_source_ref(source_ref: &str) -> String {
+    let path = Path::new(source_ref);
+    let normalized = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
 pub fn list_tasks(db_path: &Path) -> Result<Vec<TaskSummary>, String> {
     let conn = open(db_path)?;
     let mut stmt = conn
@@ -170,6 +265,15 @@ pub fn list_tasks(db_path: &Path) -> Result<Vec<TaskSummary>, String> {
 
 pub fn get_task(db_path: &Path, id: &str) -> Result<Option<TaskDetail>, String> {
     let conn = open(db_path)?;
+    let diff_json = conn
+        .query_row(
+            "SELECT diff_json FROM review_metadata WHERE task_id = ?1",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
     let summary = {
         let mut stmt = conn
             .prepare("SELECT id, created_at, source_type, source_ref, systems, stats, rule_set_json, templates_json FROM tasks WHERE id = ?1")
@@ -222,6 +326,9 @@ pub fn get_task(db_path: &Path, id: &str) -> Result<Option<TaskDetail>, String> 
         files,
         rule_set,
         templates,
+        diff: diff_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<ReviewDiff>(json).ok()),
     }))
 }
 
@@ -239,6 +346,11 @@ pub fn prune(db_path: &Path, retention_days: u32) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM tasks WHERE created_at < ?1", params![cutoff])
         .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM review_metadata WHERE task_id NOT IN (SELECT id FROM tasks)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -249,5 +361,10 @@ pub fn delete_task(db_path: &Path, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM review_metadata WHERE task_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
     conn.commit().map_err(|e| e.to_string())
 }

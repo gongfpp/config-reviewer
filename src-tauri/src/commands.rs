@@ -7,6 +7,7 @@ use std::time::Instant;
 use futures_util::future::join_all;
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -16,8 +17,8 @@ use crate::config::{self, AppConfig};
 use crate::export::{self, ExportRow};
 use crate::gateway;
 use crate::model::{
-    FileResult, GatewayConfig, ReviewFileInput, ReviewProgress, ReviewRequest, RuleSet, ScanEntry,
-    ScanResult, SystemType, Template,
+    FileResult, GatewayConfig, ReviewDiff, ReviewFileInput, ReviewProgress, ReviewRequest, RuleSet,
+    ScanEntry, ScanResult, SystemType, Template,
 };
 use crate::parse;
 use crate::results;
@@ -43,6 +44,9 @@ pub struct ReviewSummary {
     pub block: u64,
     pub fail: u64,
     pub cancelled: bool,
+    pub complete: bool,
+    pub review_signature: String,
+    pub diff: Option<ReviewDiff>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +300,9 @@ async fn run_scan(
                         parse_error: None,
                         preview: parsed.preview,
                         text_len: parsed.text.chars().count(),
+                        source_hash: format!("{:x}", sha2::Sha256::digest(content.as_bytes())),
+                        validation_issues: Vec::new(),
+                        change_status: String::new(),
                     };
                     progress.processed = 1;
                     progress.matched = 1;
@@ -350,6 +357,11 @@ fn scan_opts(
         threshold: threshold.max(1000),
         chunk_size: chunk_size.max(500),
         max_file_bytes: cfg.max_file_mb.saturating_mul(1024 * 1024),
+        validation_schemas: cfg
+            .templates
+            .iter()
+            .map(|template| (template.id.clone(), template.validation_schema.clone()))
+            .collect(),
     }
 }
 
@@ -419,8 +431,15 @@ pub async fn run_review(
     };
     let cancel = reserve_task(&state, &task_id)?;
 
-    let outcome = match config::load(&state.config_path).prepare_review(&mut request) {
-        Ok(()) => run_review_inner(&app, &state, &request, &task_id, &cancel).await,
+    let app_config = config::load(&state.config_path);
+    let outcome = match app_config.prepare_review(&mut request) {
+        Ok(()) => match config::review_signature(&app_config, &request) {
+            Ok(signature) => {
+                request.review_signature = signature;
+                run_review_inner(&app, &state, &request, &task_id, &cancel).await
+            }
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
 
@@ -446,7 +465,7 @@ fn fresh_workspace(root: &PathBuf, task_id: &str) -> Result<PathBuf, String> {
 
 pub(crate) async fn run_review_inner(
     app: &AppHandle,
-    _state: &AppState,
+    state: &AppState,
     request: &ReviewRequest,
     task_id: &str,
     cancel: &Arc<AtomicBool>,
@@ -454,13 +473,6 @@ pub(crate) async fn run_review_inner(
     let mut cfg = request.cfg.clone();
     cfg.session_id = task_id.to_string();
     cfg.api_key = secrets::load_api_key();
-    if cfg.api_key.trim().is_empty() {
-        return Err("未配置 API Key，请在「设置」中填写。".into());
-    }
-    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
-        return Err("请先配置 Base URL 与模型标识。".into());
-    }
-    let cfg = Arc::new(cfg);
     let concurrency = request.concurrency.clamp(1, 8);
     let threshold = request.chunk_threshold.max(1000);
     let chunk_size = request.chunk_size.max(500);
@@ -470,12 +482,54 @@ pub(crate) async fn run_review_inner(
         .first()
         .map(|f| f.output_format.clone())
         .unwrap_or_else(|| "standard".into());
+    let total = request.files.len();
+    let mut diff = None;
+    let mut reused: HashMap<usize, FileResult> = HashMap::new();
+    let mut files_to_review: Vec<(usize, ReviewFileInput)> =
+        request.files.iter().cloned().enumerate().collect();
+    let can_increment = request.incremental
+        && request.granularity == "per_file"
+        && matches!(request.source_type.as_str(), "dir" | "scheduled")
+        && !request.source_ref.trim().is_empty()
+        && !request.review_signature.is_empty();
+    if can_increment {
+        if let Some(baseline) = store::find_latest_baseline(
+            &state.db_path,
+            &request.source_ref,
+            &request.review_signature,
+        )? {
+            let plan = build_incremental_plan(&request.files, &request.current_paths, &baseline);
+            diff = Some(plan.diff);
+            reused = plan.reused;
+            files_to_review = plan.files_to_review;
+        }
+    }
+
+    let needs_gateway = !files_to_review.is_empty() || request.granularity == "single";
+    if needs_gateway && cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key，请在「设置」中填写。".into());
+    }
+    if needs_gateway && (cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty()) {
+        return Err("请先配置 Base URL 与模型标识。".into());
+    }
+    let cfg = Arc::new(cfg);
     // 统一分析单元信号量：文件级与块级共享同一并发上限。
     let sem = Arc::new(Semaphore::new(concurrency));
 
-    let mut all: Vec<FileResult> = Vec::new();
-    let total = request.files.len();
+    for (index, result) in &reused {
+        emit(
+            app,
+            task_id,
+            *index,
+            total,
+            &result.file,
+            "done",
+            None,
+            Some(result.clone()),
+        );
+    }
 
+    let mut reviewed: HashMap<usize, FileResult> = HashMap::new();
     if request.granularity == "single" {
         let result = review_combined(
             app,
@@ -490,50 +544,80 @@ pub(crate) async fn run_review_inner(
             cancel,
         )
         .await;
-        all.push(result);
+        reviewed.insert(0, result);
     } else {
-        let futures = request
-            .files
-            .clone()
-            .into_iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let app = app.clone();
-                let cfg = cfg.clone();
-                let sem = sem.clone();
-                let cancel = cancel.clone();
-                let task_id = task_id.to_string();
-                let output_format = file.output_format.clone();
-                async move {
-                    let result = review_one(
-                        &app,
-                        &cfg,
-                        &file,
-                        threshold,
-                        chunk_size,
-                        &output_format,
-                        &task_id,
-                        index,
-                        total,
-                        retry_count,
-                        &sem,
-                        cancel,
-                    )
-                    .await;
-                    (index, result)
-                }
-            });
+        let futures = files_to_review.into_iter().map(|(index, file)| {
+            let app = app.clone();
+            let cfg = cfg.clone();
+            let sem = sem.clone();
+            let cancel = cancel.clone();
+            let task_id = task_id.to_string();
+            let output_format = file.output_format.clone();
+            async move {
+                let result = review_one(
+                    &app,
+                    &cfg,
+                    &file,
+                    threshold,
+                    chunk_size,
+                    &output_format,
+                    &task_id,
+                    index,
+                    total,
+                    retry_count,
+                    &sem,
+                    cancel,
+                )
+                .await;
+                (index, result)
+            }
+        });
         // 限制整个文件的在途数量，避免移除数量上限后大量解析文本同时驻留内存。
         let mut results = stream::iter(futures)
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
         results.sort_by_key(|(index, _)| *index);
-        all.extend(results.into_iter().map(|(_, result)| result));
+        reviewed.extend(results);
+    }
+
+    let mut all = Vec::with_capacity(total);
+    if request.granularity == "single" {
+        all.extend(reviewed.into_values());
+    } else {
+        for index in 0..total {
+            if let Some(result) = reused.remove(&index) {
+                all.push(result);
+            } else if let Some(result) = reviewed.remove(&index) {
+                all.push(result);
+            }
+        }
     }
 
     let cancelled = cancel.load(Ordering::Relaxed);
     let (pass, conditional, block, fail) = tally(&all);
+    let expected: std::collections::HashSet<String> = if request.current_paths.is_empty() {
+        request
+            .files
+            .iter()
+            .map(|file| relative_key(&file.path))
+            .collect()
+    } else {
+        request
+            .current_paths
+            .iter()
+            .map(|path| relative_key(path))
+            .collect()
+    };
+    let actual: std::collections::HashSet<String> = all
+        .iter()
+        .map(|result| relative_key(&result.file))
+        .collect();
+    let complete = !cancelled
+        && fail == 0
+        && (!expected.is_empty() || diff.is_some())
+        && expected == actual
+        && request.granularity == "per_file";
     Ok(ReviewSummary {
         task_id: task_id.to_string(),
         results: all,
@@ -542,7 +626,92 @@ pub(crate) async fn run_review_inner(
         block,
         fail,
         cancelled,
+        complete,
+        review_signature: request.review_signature.clone(),
+        diff,
     })
+}
+
+fn relative_key(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+struct IncrementalPlan {
+    diff: ReviewDiff,
+    reused: HashMap<usize, FileResult>,
+    files_to_review: Vec<(usize, ReviewFileInput)>,
+}
+
+fn build_incremental_plan(
+    files: &[ReviewFileInput],
+    current_paths: &[String],
+    baseline: &store::TaskDetail,
+) -> IncrementalPlan {
+    let previous: HashMap<String, FileResult> = baseline
+        .files
+        .iter()
+        .map(|result| (relative_key(&result.file), result.clone()))
+        .collect();
+    let current_keys: std::collections::HashSet<String> = if current_paths.is_empty() {
+        files.iter().map(|file| relative_key(&file.path)).collect()
+    } else {
+        current_paths
+            .iter()
+            .map(|path| relative_key(path))
+            .collect()
+    };
+    let deleted_paths = baseline
+        .files
+        .iter()
+        .filter(|result| !current_keys.contains(&relative_key(&result.file)))
+        .map(|result| result.file.clone())
+        .collect::<Vec<_>>();
+    let mut added = 0;
+    let mut modified = 0;
+    let mut unchanged = 0;
+    let mut reused = HashMap::new();
+    let mut files_to_review = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if let Some(old) = previous.get(&relative_key(&file.path)) {
+            if !file.source_hash.is_empty() && old.source_hash == file.source_hash {
+                let mut result = old.clone();
+                result.change_status = "unchanged".into();
+                result.duration_ms = 0;
+                reused.insert(index, result);
+                unchanged += 1;
+                continue;
+            }
+            modified += 1;
+            let mut changed = file.clone();
+            changed.change_status = "modified".into();
+            files_to_review.push((index, changed));
+        } else {
+            added += 1;
+            let mut changed = file.clone();
+            changed.change_status = "added".into();
+            files_to_review.push((index, changed));
+        }
+    }
+    IncrementalPlan {
+        diff: ReviewDiff {
+            baseline_task_id: baseline.summary.id.clone(),
+            baseline_created_at: baseline.summary.created_at,
+            added,
+            modified,
+            unchanged,
+            deleted_paths,
+        },
+        reused,
+        files_to_review,
+    }
 }
 
 async fn parse_in_background(
@@ -604,6 +773,9 @@ async fn review_one(
                 template_id: file.template_id.clone(),
                 verdict: "失败".into(),
                 error: Some(err),
+                source_hash: file.source_hash.clone(),
+                local_validation_issues: file.local_validation_issues.clone(),
+                change_status: file.change_status.clone(),
                 chunks: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
                 ..Default::default()
@@ -663,6 +835,9 @@ async fn review_one(
     if result.error.is_some() {
         result.verdict = "失败".into();
     }
+    result.source_hash = file.source_hash.clone();
+    result.local_validation_issues = file.local_validation_issues.clone();
+    result.change_status = file.change_status.clone();
     emit(
         app,
         task_id,
@@ -1143,12 +1318,15 @@ pub fn save_task(
         block: summary.block,
         fail: summary.fail,
     };
-    store::save_task(
+    store::save_task_with_metadata(
         &state.db_path,
         &task,
         &summary.results,
         &rule_set,
         &templates,
+        &summary.review_signature,
+        summary.complete,
+        summary.diff.as_ref(),
     )
 }
 
@@ -1204,6 +1382,22 @@ pub async fn export_text(path: String, content: String) -> Result<(), String> {
 mod task_tests {
     use super::*;
 
+    fn review_file(path: &str, hash: &str) -> ReviewFileInput {
+        ReviewFileInput {
+            path: path.into(),
+            abs_path: path.into(),
+            name: path.into(),
+            kind: "json".into(),
+            system: Some("apollo".into()),
+            template_id: "tpl-apollo".into(),
+            template_content: "prompt".into(),
+            output_format: "standard".into(),
+            source_hash: hash.into(),
+            local_validation_issues: Vec::new(),
+            change_status: String::new(),
+        }
+    }
+
     #[test]
     fn scan_and_review_share_atomic_reservation_and_release() {
         let state = AppState {
@@ -1230,5 +1424,75 @@ mod task_tests {
         state.cancels.lock().unwrap().clear();
         state.shutting_down.store(true, Ordering::Relaxed);
         assert!(reserve_task(&state, "after-quit").is_err());
+    }
+
+    #[test]
+    fn incremental_plan_reuses_unchanged_and_reports_added_modified_deleted() {
+        let baseline = store::TaskDetail {
+            summary: TaskSummary {
+                id: "previous".into(),
+                created_at: 123,
+                source_type: "dir".into(),
+                source_ref: "/repo/config".into(),
+                systems: vec!["apollo".into()],
+                total_files: 3,
+                pass: 3,
+                conditional: 0,
+                block: 0,
+                fail: 0,
+            },
+            files: vec![
+                FileResult {
+                    file: "same.json".into(),
+                    source_hash: "same".into(),
+                    verdict: "通过".into(),
+                    ..Default::default()
+                },
+                FileResult {
+                    file: "changed.json".into(),
+                    source_hash: "old".into(),
+                    verdict: "通过".into(),
+                    ..Default::default()
+                },
+                FileResult {
+                    file: "removed.json".into(),
+                    source_hash: "removed".into(),
+                    verdict: "通过".into(),
+                    ..Default::default()
+                },
+            ],
+            rule_set: None,
+            templates: Vec::new(),
+            diff: None,
+        };
+        let files = vec![
+            review_file("same.json", "same"),
+            review_file("changed.json", "new"),
+            review_file("added.json", "added"),
+        ];
+        let paths = files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        let plan = build_incremental_plan(&files, &paths, &baseline);
+        assert_eq!(plan.diff.baseline_task_id, "previous");
+        assert_eq!(
+            (plan.diff.added, plan.diff.modified, plan.diff.unchanged),
+            (1, 1, 1)
+        );
+        assert_eq!(plan.diff.deleted_paths, vec!["removed.json"]);
+        assert_eq!(plan.reused.len(), 1);
+        assert_eq!(plan.reused[&0].change_status, "unchanged");
+        assert_eq!(plan.files_to_review.len(), 2);
+        assert_eq!(plan.files_to_review[0].1.change_status, "modified");
+        assert_eq!(plan.files_to_review[1].1.change_status, "added");
+
+        let empty = build_incremental_plan(&[], &[], &baseline);
+        assert_eq!(empty.diff.deleted_paths.len(), 3);
+        assert_eq!(
+            (empty.diff.added, empty.diff.modified, empty.diff.unchanged),
+            (0, 0, 0)
+        );
+        assert!(empty.files_to_review.is_empty());
     }
 }

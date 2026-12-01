@@ -108,6 +108,7 @@ pub fn parse_result(
         duration_ms,
         raw: raw.to_string(),
         error,
+        ..Default::default()
     }
 }
 

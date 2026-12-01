@@ -98,6 +98,7 @@ fn opts() -> scan::ScanOptions {
         threshold: 12000,
         chunk_size: 8000,
         max_file_bytes: 1024 * 1024,
+        validation_schemas: std::collections::HashMap::new(),
     }
 }
 fn zip_fixture(path: &std::path::Path, files: &[(&str, &[u8])]) {
@@ -480,6 +481,100 @@ fn history_retention_removes_only_old_tasks() {
     let tasks = store::list_tasks(&db).unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].id, "new");
+}
+
+#[test]
+fn incremental_history_uses_only_compatible_complete_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_dir = temp.path().join("config-source");
+    std::fs::create_dir(&source_dir).unwrap();
+    let db = temp.path().join("history.db");
+    let rules = rules::default_rule_sets().remove(0);
+    let mut baseline_summary = summary("baseline");
+    baseline_summary.source_ref = source_dir.to_string_lossy().into_owned();
+    let baseline_file = model::FileResult {
+        file: "app.json".into(),
+        verdict: "通过".into(),
+        source_hash: "sha256-app".into(),
+        ..Default::default()
+    };
+    let diff = model::ReviewDiff {
+        baseline_task_id: "older".into(),
+        baseline_created_at: 10,
+        added: 1,
+        modified: 0,
+        unchanged: 2,
+        deleted_paths: vec!["gone.json".into()],
+    };
+    store::save_task_with_metadata(
+        &db,
+        &baseline_summary,
+        std::slice::from_ref(&baseline_file),
+        &rules,
+        &[],
+        "criteria-a",
+        true,
+        Some(&diff),
+    )
+    .unwrap();
+    let saved = store::get_task(&db, "baseline").unwrap().unwrap();
+    assert_eq!(saved.diff.unwrap().deleted_paths, vec!["gone.json"]);
+
+    let mut partial_summary = baseline_summary.clone();
+    partial_summary.id = "partial".into();
+    partial_summary.created_at += 1;
+    store::save_task_with_metadata(
+        &db,
+        &partial_summary,
+        std::slice::from_ref(&baseline_file),
+        &rules,
+        &[],
+        "criteria-a",
+        false,
+        None,
+    )
+    .unwrap();
+
+    let latest = store::find_latest_baseline(&db, &baseline_summary.source_ref, "criteria-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.summary.id, "baseline");
+    assert!(
+        store::find_latest_baseline(&db, &baseline_summary.source_ref, "criteria-b")
+            .unwrap()
+            .is_none()
+    );
+
+    let mut deletion_summary = baseline_summary.clone();
+    deletion_summary.id = "all-deleted".into();
+    deletion_summary.created_at += 2;
+    deletion_summary.total_files = 0;
+    deletion_summary.pass = 0;
+    let deletion_diff = model::ReviewDiff {
+        baseline_task_id: "baseline".into(),
+        baseline_created_at: baseline_summary.created_at,
+        added: 0,
+        modified: 0,
+        unchanged: 0,
+        deleted_paths: vec!["app.json".into()],
+    };
+    store::save_task_with_metadata(
+        &db,
+        &deletion_summary,
+        &[],
+        &rules,
+        &[],
+        "criteria-a",
+        true,
+        Some(&deletion_diff),
+    )
+    .unwrap();
+    let empty_baseline =
+        store::find_latest_baseline(&db, &baseline_summary.source_ref, "criteria-a")
+            .unwrap()
+            .unwrap();
+    assert_eq!(empty_baseline.summary.id, "all-deleted");
+    assert!(empty_baseline.files.is_empty());
 }
 #[tokio::test]
 async fn mixed_package_to_review_history_and_excel() {
@@ -1042,6 +1137,82 @@ fn module_review_request() -> crate::model::ReviewRequest {
 }
 
 #[test]
+fn json_schema_validation_is_applied_during_local_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    std::fs::create_dir(&input).unwrap();
+    std::fs::write(input.join("apollo-prod.json"), r#"{"port":"bad"}"#).unwrap();
+    let mut options = opts();
+    options.validation_schemas.insert(
+        "tpl-apollo".into(),
+        r#"{"type":"object","properties":{"port":{"type":"integer"}},"required":["port"]}"#.into(),
+    );
+    let entries = scan::scan_directory(
+        &input,
+        &rules::default_rule_sets()[0],
+        &temp.path().join("workspace"),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].source_hash.len(), 64);
+    assert_eq!(entries[0].validation_issues.len(), 1);
+    assert!(entries[0].validation_issues[0].contains("/port"));
+}
+
+#[test]
+fn directory_zip_member_paths_are_stable_between_scans() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    std::fs::create_dir(&input).unwrap();
+    let archive = input.join("release.zip");
+    zip_fixture(&archive, &[("apollo-prod.json", br#"{"port":8080}"#)]);
+    let rules = rules::default_rule_sets()[0].clone();
+    let first = scan::scan_directory(&input, &rules, &temp.path().join("work-a"), &opts()).unwrap();
+    let second =
+        scan::scan_directory(&input, &rules, &temp.path().join("work-b"), &opts()).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].path, "release.zip/apollo-prod.json");
+    assert_eq!(first[0].path, second[0].path);
+}
+
+#[test]
+fn review_signature_changes_with_criteria_but_not_secret_key() {
+    let config = config::AppConfig::default();
+    let mut request = module_review_request();
+    request.rule_set_id = "rs-default".into();
+    request.cfg.base_url = "http://localhost/v1".into();
+    request.cfg.model = "mock".into();
+    let initial = config::review_signature(&config, &request).unwrap();
+    request.cfg.api_key = "different-secret".into();
+    assert_eq!(
+        initial,
+        config::review_signature(&config, &request).unwrap()
+    );
+    request.cfg.model = "another-model".into();
+    assert_ne!(
+        initial,
+        config::review_signature(&config, &request).unwrap()
+    );
+    request.cfg.model = "mock".into();
+    let mut changed = config.clone();
+    changed.templates[0].content.push_str(" changed");
+    assert_ne!(
+        initial,
+        config::review_signature(&changed, &request).unwrap()
+    );
+}
+
+#[test]
+fn invalid_json_schema_is_rejected_when_saving_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.json");
+    let mut config = config::AppConfig::default();
+    config.templates[0].validation_schema = r#"{"type":"not-a-json-type"}"#.into();
+    assert!(config::save(&path, &config).is_err());
+}
+
+#[test]
 fn review_uses_current_module_input_prompt_and_output_contract() {
     let mut config = config::AppConfig::default();
     let template = config
@@ -1082,6 +1253,21 @@ fn review_uses_current_module_input_prompt_and_output_contract() {
     config.prepare_review(&mut request).unwrap();
     assert!(request.files[0].template_content.contains("新的检查要求"));
     config.systems.retain(|m| m.id != "apollo");
+    assert!(config.prepare_review(&mut request).is_err());
+}
+
+#[test]
+fn empty_directory_comparison_is_allowed_only_for_incremental_directory_reviews() {
+    let config = config::AppConfig::default();
+    let mut request = module_review_request();
+    request.files.clear();
+    assert!(config.prepare_review(&mut request).is_err());
+    request.incremental = true;
+    request.source_type = "dir".into();
+    request.source_ref = "/tmp/configs".into();
+    request.granularity = "per_file".into();
+    assert!(config.prepare_review(&mut request).is_ok());
+    request.source_type = "upload".into();
     assert!(config.prepare_review(&mut request).is_err());
 }
 
