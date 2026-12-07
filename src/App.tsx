@@ -122,7 +122,7 @@ export default function App() {
   useEffect(() => { void getVersion().then(setAppVersion); }, []);
   const [source, setSource] = useState<"upload" | "dir" | "text">("upload");
   const [uploadPaths, setUploadPaths] = useState<string[]>([]);
-  const [dirPath, setDirPath] = useState("");
+  const [dirPaths, setDirPaths] = useState<string[]>([]);
   const [recursive, setRecursive] = useState(true);
   const [matchedOnly, setMatchedOnly] = useState(true);
   const [textContent, setTextContent] = useState("");
@@ -328,8 +328,14 @@ export default function App() {
   };
 
   const pickDir = async () => {
-    const selected = await open({ directory: true });
-    if (typeof selected === "string") setDirPath(selected);
+    const selected = await open({ directory: true, multiple: true });
+    if (!selected) return;
+    const next = Array.isArray(selected) ? selected : [selected];
+    // 去掉空值与重复项
+    setDirPaths((prev) => {
+      const seen = new Set(prev);
+      return [...prev, ...next.filter((p) => !seen.has(p) && p.trim() !== "")];
+    });
   };
 
   const doScan = async () => {
@@ -359,10 +365,10 @@ export default function App() {
       });
       let result: ScanResult;
       if (source === "dir") {
-        if (!dirPath.trim()) throw new Error("请填写目录路径");
-        result = await api.scanDirectory({
+        if (dirPaths.length === 0) throw new Error("请选择至少一个目录");
+        result = await api.scanDirectories({
           requestId,
-          path: dirPath,
+          paths: dirPaths,
           ruleSet,
           recursive,
           matchedOnly,
@@ -473,9 +479,13 @@ export default function App() {
   const persistTask = async (summary: ReviewSummary) => {
     if (!scan || !ruleSet) return;
     if (summary.results.length === 0 && !summary.diff) return;
+    // 多目录扫描用分号连接绝对路径，保证历史可读且可回填重评。
+    const sourceRef = (scan.source_dirs?.length ?? 0) > 1
+      ? scan.source_dirs.join("; ")
+      : scan.source_ref;
     await api.saveTask({
       sourceType: scan.source_type,
-      sourceRef: scan.source_ref,
+      sourceRef,
       ruleSet: scan.rule_set,
       templates: scan.templates,
       summary,
@@ -750,7 +760,8 @@ export default function App() {
       toast("该来源为上传/文本，原始文件已清理，无法重评；请重新选择来源。");
       return;
     }
-    setDirPath(historyDetail.summary.source_ref);
+    const refs = historyDetail.summary.source_ref.split("; ").filter((s) => s.trim() !== "");
+    setDirPaths(refs.length > 1 ? refs : [historyDetail.summary.source_ref]);
     setSource("dir");
     setHistoryDetail(null);
     setView("task");
@@ -939,14 +950,30 @@ export default function App() {
                   {source === "dir" && (
                     <>
                       <div className="field">
-                        <label>目录路径</label>
+                        <label>目录路径（可多选多个仓库目录）</label>
                         <div className="inline">
-                          <input value={dirPath} onChange={(e) => setDirPath(e.target.value)} placeholder={"D:\\release\\2026Q3-mixed"} />
                           <button className="btn" onClick={pickDir}>
-                            浏览…
+                            浏览目录…
                           </button>
                         </div>
+                        <small>可一次选择多个目录或不同 Git 仓库，批量扫描并一起评审。</small>
                       </div>
+                      {dirPaths.length > 0 && (
+                        <div className="preview-box" style={{ maxHeight: 140 }}>
+                          {dirPaths.map((p, i) => (
+                            <div key={i} className="inline" style={{ gap: 6 }}>
+                              <span className="path">{p}</span>
+                              <button
+                                className="link"
+                                onClick={() => setDirPaths((prev) => prev.filter((_, idx) => idx !== i))}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          ))}
+                          <button className="btn btn-sm" onClick={() => setDirPaths([])}>清空</button>
+                        </div>
+                      )}
                       <label className="checkline">
                         <input type="checkbox" checked={recursive} onChange={(e) => setRecursive(e.target.checked)} /> 递归扫描子目录
                       </label>

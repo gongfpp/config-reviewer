@@ -105,7 +105,7 @@ pub(crate) fn reserve_task(state: &AppState, task_id: &str) -> Result<Arc<Atomic
 }
 
 enum ScanSource {
-    Directory(String),
+    Directory(Vec<String>),
     Uploads(Vec<String>),
     Text { content: String, system: String },
 }
@@ -126,7 +126,35 @@ pub async fn scan_directory(
     run_scan(
         app,
         state,
-        ScanSource::Directory(path),
+        ScanSource::Directory(vec![path]),
+        rule_set,
+        recursive,
+        matched_only,
+        threshold,
+        chunk_size,
+        request_id,
+    )
+    .await
+}
+
+/// 多目录批量扫描：一次选择多个本地目录（可含不同 git 仓库）统一评审。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // IPC 参数保持兼容。
+pub async fn scan_directories(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    rule_set: RuleSet,
+    recursive: bool,
+    matched_only: bool,
+    threshold: usize,
+    chunk_size: usize,
+    request_id: Option<String>,
+) -> Result<ScanResult, String> {
+    run_scan(
+        app,
+        state,
+        ScanSource::Directory(paths),
         rule_set,
         recursive,
         matched_only,
@@ -234,17 +262,30 @@ async fn run_scan(
         let opts = scan_opts(&cfg, recursive, matched_only, threshold, chunk_size);
         let workspace = fresh_workspace(&root, &worker_id)?;
         let result = (|| {
-            let (source_type, source_ref, entries) = match source {
-                ScanSource::Directory(path) => {
-                    let entries = scan::scan_directory_with_progress(
-                        PathBuf::from(&path).as_path(),
+            let (source_type, source_ref, entries, source_dirs) = match source {
+                ScanSource::Directory(paths) => {
+                    // 空路径过滤 + 规范化；目录存在性由 scan 层逐个校验并给出明确中文错误。
+                    let paths: Vec<String> = paths
+                        .into_iter()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let source_dirs = paths.clone();
+                    let dirs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                    let entries = scan::scan_directories_with_progress(
+                        &dirs,
                         &rule_set,
                         &workspace,
                         &opts,
                         &mut progress,
                         &mut observer,
                     )?;
-                    ("dir", path, entries)
+                    let source_ref = if dirs.len() == 1 {
+                        dirs[0].to_string_lossy().to_string()
+                    } else {
+                        format!("{} 个目录", dirs.len())
+                    };
+                    ("dir", source_ref, entries, source_dirs)
                 }
                 ScanSource::Uploads(paths) => {
                     let entries = scan::scan_uploads_with_progress(
@@ -264,7 +305,7 @@ async fn run_scan(
                     } else {
                         format!("{} 个文件", paths.len())
                     };
-                    ("upload", source_ref, entries)
+                    ("upload", source_ref, entries, Vec::new())
                 }
                 ScanSource::Text { content, system } => {
                     let template_id = cfg.module_template(&system)?.id.clone();
@@ -308,7 +349,7 @@ async fn run_scan(
                     progress.matched = 1;
                     progress.phase = "done".into();
                     observer(&progress)?;
-                    ("text", name, vec![entry])
+                    ("text", name, vec![entry], Vec::new())
                 }
             };
             build_result(
@@ -320,6 +361,7 @@ async fn run_scan(
                 progress.discovered,
                 rule_set,
                 &cfg,
+                source_dirs,
             )
         })();
         if result.is_err() {
@@ -375,6 +417,7 @@ fn build_result(
     discovered: usize,
     rule_set: RuleSet,
     cfg: &AppConfig,
+    source_dirs: Vec<String>,
 ) -> Result<ScanResult, String> {
     let total_files = discovered as u64;
     let matched_files = entries.iter().filter(|e| e.matched).count() as u64;
@@ -383,6 +426,7 @@ fn build_result(
         task_id,
         source_type: source_type.into(),
         source_ref: source_ref.into(),
+        source_dirs,
         total_files,
         matched_files,
         total_bytes,

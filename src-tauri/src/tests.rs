@@ -879,8 +879,8 @@ fn scan_reports_real_totals_and_can_cancel_before_parsing() {
     }
     let mut progress = scan::initial_progress("test".into());
     let mut events = Vec::new();
-    let entries = scan::scan_directory_with_progress(
-        temp.path(),
+    let entries = scan::scan_directories_with_progress(
+        &[temp.path().to_path_buf()],
         &rules::default_rule_sets()[0],
         &temp.path().join("work"),
         &opts(),
@@ -900,8 +900,8 @@ fn scan_reports_real_totals_and_can_cancel_before_parsing() {
     assert_eq!(last.total, Some(3));
     assert_eq!(last.processed, 3);
     assert_eq!(last.matched, 2);
-    let result = scan::scan_directory_with_progress(
-        temp.path(),
+    let result = scan::scan_directories_with_progress(
+        &[temp.path().to_path_buf()],
         &rules::default_rule_sets()[0],
         &temp.path().join("work"),
         &opts(),
@@ -926,8 +926,8 @@ fn unmatched_large_scan_counts_every_file_without_a_file_limit() {
     let mut options = opts();
     options.matched_only = true;
     let mut progress = scan::initial_progress("unmatched".into());
-    let entries = scan::scan_directory_with_progress(
-        temp.path(),
+    let entries = scan::scan_directories_with_progress(
+        &[temp.path().to_path_buf()],
         &rules::default_rule_sets()[0],
         &temp.path().join("work"),
         &options,
@@ -940,6 +940,55 @@ fn unmatched_large_scan_counts_every_file_without_a_file_limit() {
     assert_eq!(progress.processed, 1001);
     assert_eq!(progress.total, Some(1001));
     assert_eq!(progress.matched, 0);
+}
+
+#[test]
+fn multi_directory_scan_merges_entries_and_rejects_missing_dirs() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::write(repo_a.join("apollo-a.json"), "{\"a\":1}").unwrap();
+    std::fs::write(repo_a.join("notes.txt"), "hello").unwrap();
+    let repo_b = temp.path().join("repo-b");
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::write(repo_b.join("job-config-1.xlsx"), "{}").unwrap();
+
+    let mut progress = scan::initial_progress("multi".into());
+    let entries = scan::scan_directories_with_progress(
+        &[repo_a.clone(), repo_b],
+        &rules::default_rule_sets()[0],
+        &temp.path().join("work"),
+        &opts(),
+        &mut progress,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 3);
+    let matched = entries.iter().filter(|e| e.matched).count();
+    assert_eq!(matched, 2); // apollo-a.json + job-config-1.xlsx
+
+    // 空目录列表与不存在的目录都要给出明确错误，而不是 os error 3。
+    let empty = scan::scan_directories_with_progress(
+        &[],
+        &rules::default_rule_sets()[0],
+        &temp.path().join("work"),
+        &opts(),
+        &mut scan::initial_progress("empty".into()),
+        &mut |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(empty.contains("至少选择一个目录"));
+
+    let missing = scan::scan_directories_with_progress(
+        &[temp.path().join("does-not-exist")],
+        &rules::default_rule_sets()[0],
+        &temp.path().join("work"),
+        &opts(),
+        &mut scan::initial_progress("missing".into()),
+        &mut |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(missing.contains("不存在"), "{missing}");
 }
 
 #[test]
@@ -1474,8 +1523,8 @@ fn large_directory_and_multiple_uploads_have_exact_counts_without_git_metadata()
         paths.push(path.to_string_lossy().into_owned());
     }
     let mut progress = scan::initial_progress("directory".into());
-    let entries = scan::scan_directory_with_progress(
-        &dir,
+    let entries = scan::scan_directories_with_progress(
+        &[dir.clone()],
         &rules::default_rule_sets()[0],
         &temp.path().join("work"),
         &opts(),

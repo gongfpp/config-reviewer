@@ -96,6 +96,9 @@ pub struct ScanResult {
     pub task_id: String,
     pub source_type: String,
     pub source_ref: String,
+    /// 本次扫描的来源目录绝对路径列表（多目录扫描时为多个，单目录时为一个）。
+    #[serde(default)]
+    pub source_dirs: Vec<String>,
     pub total_files: u64,
     pub matched_files: u64,
     pub total_bytes: u64,

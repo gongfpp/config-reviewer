@@ -37,6 +37,16 @@ export const scanDirectory = (args: {
   chunkSize: number;
 }) => invoke<ScanResult>("scan_directory", args);
 
+export const scanDirectories = (args: {
+  requestId: string;
+  paths: string[];
+  ruleSet: RuleSet;
+  recursive: boolean;
+  matchedOnly: boolean;
+  threshold: number;
+  chunkSize: number;
+}) => invoke<ScanResult>("scan_directories", args);
+
 export const scanUploads = (args: {
   requestId: string;
   paths: string[];

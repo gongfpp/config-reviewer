@@ -107,6 +107,9 @@ button { border: 0; background: none; cursor: pointer; }
 .inline { display: flex; gap: 9px; align-items: center; }
 .inline input { flex: 1; }
 .checkline { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin-top: 8px; }
+.weekdays { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.weekdays label.chips { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border: 1px solid #d8cfbd; border-radius: 2px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.weekdays label.chips input { margin: 0; }
 
 .summary { display: grid; grid-template-columns: repeat(4, 1fr); margin-top: 15px;
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }

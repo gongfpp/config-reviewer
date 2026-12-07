@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{Datelike, TimeZone};
 use futures_util::FutureExt;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,18 @@ pub struct ScheduleConfig {
     pub git_pull: bool,
     pub only_changed: bool,
     pub rule_set_id: String,
+    /// 每天触发时刻 HH:MM（本地时间，24 小时制）。为空时退回按 interval_minutes 间隔触发。
+    #[serde(default)]
+    pub time_of_day: String,
+    /// 星期几触发（0=周一 … 6=周日）。仅 time_of_day 非空时生效；为空表示每天。
+    #[serde(default)]
+    pub weekdays: Vec<u8>,
+    /// 执行前自动切换到目标 Git 分支（需要 git_pull 开启）。
+    #[serde(default)]
+    pub auto_switch_branch: bool,
+    /// 自动切换到的目标分支名。
+    #[serde(default)]
+    pub target_branch: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -87,6 +100,53 @@ fn next_run(finished: i64, minutes: u32) -> i64 {
     finished.saturating_add(i64::from(minutes) * 60_000)
 }
 
+/// 解析 `HH:MM`，返回 (时, 分)；解析失败返回 None。
+fn parse_time_of_day(value: &str) -> Option<(u32, u32)> {
+    let s = value.trim();
+    let mut parts = s.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    if h > 23 || m > 59 || parts.next().is_some() {
+        return None;
+    }
+    Some((h, m))
+}
+
+/// 按配置计算下一次触发时间。
+/// 未设置 time_of_day：从 finished 时刻按 interval_minutes 推进（旧行为）。
+/// 设置了 time_of_day：返回「下一个满足 weekdays 且严格晚于 finished」的本地 HH:MM 触发点。
+fn next_trigger(config: &ScheduleConfig, finished: i64) -> Option<i64> {
+    if !config.enabled {
+        return None;
+    }
+    let time_of_day = config.time_of_day.trim();
+    if time_of_day.is_empty() {
+        return Some(next_run(finished, config.interval_minutes));
+    }
+    let (hour, minute) = parse_time_of_day(time_of_day)?;
+    let weekdays = &config.weekdays;
+    let base = chrono::Local.timestamp_millis_opt(finished).single()?;
+    let today = base.date_naive();
+    // 最多找 8 天，必然覆盖一周内的合法星期。
+    for offset in 0..8i64 {
+        let day = today + chrono::Duration::days(offset);
+        if !weekdays.is_empty() {
+            let wd = day.weekday().num_days_from_monday() as u8;
+            if !weekdays.contains(&wd) {
+                continue;
+            }
+        }
+        let candidate = chrono::Local
+            .from_local_datetime(&day.and_hms_opt(hour, minute, 0)?)
+            .single()?;
+        let ts = candidate.timestamp_millis();
+        if ts > finished {
+            return Some(ts);
+        }
+    }
+    None
+}
+
 fn db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| format!("定时任务数据库无法打开：{e}"))?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -129,10 +189,7 @@ impl SchedulerState {
                     run.finished_at = Some(now());
                     run.message = "上次运行在程序退出时中断；下一轮将重新检查资料。".into();
                     job.last_fingerprint.clear();
-                    job.next_run_at = job
-                        .config
-                        .enabled
-                        .then(|| next_run(now(), job.config.interval_minutes));
+                    job.next_run_at = next_trigger(&job.config, now());
                     changed = true;
                 }
             }
@@ -160,11 +217,27 @@ fn validate(config: &mut ScheduleConfig, app_config: &AppConfig) -> Result<(), S
     Uuid::parse_str(&config.id).map_err(|_| "定时任务 ID 无效".to_string())?;
     config.name = config.name.trim().to_string();
     config.directory = config.directory.trim().to_string();
+    config.time_of_day = config.time_of_day.trim().to_string();
+    config.target_branch = config.target_branch.trim().to_string();
     if config.name.is_empty() || config.name.chars().count() > 80 {
         return Err("任务名称需为 1–80 个字符".into());
     }
     if !(1..=525600).contains(&config.interval_minutes) {
         return Err("执行间隔需为 1–525600 分钟".into());
+    }
+    if !config.time_of_day.is_empty() && parse_time_of_day(&config.time_of_day).is_none() {
+        return Err("触发时刻需为 HH:MM（例如 09:30）".into());
+    }
+    if config.weekdays.iter().any(|d| *d > 6) {
+        return Err("星期取值需为 0（周一）到 6（周日）".into());
+    }
+    if config.auto_switch_branch {
+        if !config.git_pull {
+            return Err("自动切换分支需要同时开启 Git 拉取".into());
+        }
+        if config.target_branch.is_empty() {
+            return Err("启用自动切换分支时请填写目标分支名".into());
+        }
     }
     if !Path::new(&config.directory).is_absolute() || !Path::new(&config.directory).is_dir() {
         return Err("请选择存在的绝对目录路径".into());
@@ -206,15 +279,11 @@ pub fn save_schedule(
     let mut jobs = data.jobs.clone();
     if let Some(job) = jobs.iter_mut().find(|j| j.config.id == config.id) {
         // 保存不会丢掉最近结果；配置变化在下一次内容签名中重新检查。
-        job.next_run_at = config
-            .enabled
-            .then(|| next_run(now(), config.interval_minutes));
+        job.next_run_at = next_trigger(&config, now());
         job.config = config;
     } else {
         jobs.push(ScheduledJob {
-            next_run_at: config
-                .enabled
-                .then(|| next_run(now(), config.interval_minutes)),
+            next_run_at: next_trigger(&config, now()),
             config,
             last_run: None,
             last_fingerprint: String::new(),
@@ -557,17 +626,28 @@ async fn execute(
     if job.config.git_pull {
         let path = PathBuf::from(&job.config.directory);
         let flag = cancel.clone();
-        let git =
-            tauri::async_runtime::spawn_blocking(move || git_sync::pull_repository(&path, &flag))
-                .await
-                .map_err(|e| format!("Git 更新线程异常：{e}"))??;
+        let target = job.config.target_branch.trim().to_string();
+        let switch = job.config.auto_switch_branch;
+        let git = tauri::async_runtime::spawn_blocking(move || {
+            if switch {
+                git_sync::switch_branch(&path, &target, &flag)
+            } else {
+                git_sync::pull_repository(&path, &flag)
+            }
+        })
+        .await
+        .map_err(|e| format!("Git 更新线程异常：{e}"))??;
         update(app, task_id, true, |run| {
             run.before_commit = git.before_commit;
             run.after_commit = git.after_commit;
             run.message = format!(
                 "{}：{}",
                 if git.updated {
-                    "Git 已更新"
+                    if switch {
+                        "已切换分支并更新"
+                    } else {
+                        "Git 已更新"
+                    }
                 } else {
                     "Git 已是最新"
                 },
@@ -604,7 +684,7 @@ async fn execute(
     );
     let mut entries = tauri::async_runtime::spawn_blocking(move || {
         let mut progress = scan::initial_progress(task.clone());
-        scan::scan_directory_with_progress(&dir, &rules, &work, &opts, &mut progress, &mut |p| {
+        scan::scan_directories_with_progress(&[dir], &rules, &work, &opts, &mut progress, &mut |p| {
             check_cancel(&flag)?;
             update(&app2, &task, p.phase == "done", |run| {
                 run.phase = p.phase.clone();
@@ -886,10 +966,7 @@ fn complete_job(
             job.last_fingerprint.clear();
         }
     }
-    job.next_run_at = job
-        .config
-        .enabled
-        .then(|| next_run(finished, job.config.interval_minutes));
+    job.next_run_at = next_trigger(&job.config, finished);
 }
 
 fn history_summary(task_id: &str, directory: &str, results: &[FileResult]) -> store::TaskSummary {
@@ -930,6 +1007,10 @@ mod tests {
                 git_pull: false,
                 only_changed: true,
                 rule_set_id: "default".into(),
+                time_of_day: String::new(),
+                weekdays: Vec::new(),
+                auto_switch_branch: false,
+                target_branch: String::new(),
             },
             next_run_at: Some(100),
             last_run: Some(ScheduleRun {
@@ -1108,5 +1189,53 @@ mod tests {
             let _cleanup = WorkspaceCleanup(work.clone());
         }
         assert!(!work.exists());
+    }
+
+    #[test]
+    fn next_trigger_honors_time_of_day_and_weekdays() {
+        // 周五 2026-11-27（第 47 周）08:00 本地时间作为基准。
+        // 用 UTC 构造一个确定时刻：Asia/Taipei UTC+8。
+        // 取一个固定的本地时间基准：2026-11-27T08:00:00+08:00。
+        fn local_ts(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+            let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap();
+            chrono::Local
+                .from_local_datetime(&naive)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        }
+        let mut base = ScheduleConfig {
+            id: "id".into(),
+            name: "t".into(),
+            directory: "/tmp".into(),
+            interval_minutes: 30,
+            enabled: true,
+            git_pull: false,
+            only_changed: true,
+            rule_set_id: "default".into(),
+            time_of_day: "09:30".into(),
+            weekdays: Vec::new(),
+            auto_switch_branch: false,
+            target_branch: String::new(),
+        };
+        // 基准时刻 08:00，当天的 09:30 下一次触发。
+        let finished = local_ts(2026, 11, 27, 8, 0);
+        let next = next_trigger(&base, finished).unwrap();
+        assert_eq!(next, local_ts(2026, 11, 27, 9, 30));
+        // 已经过了 09:30 → 第二天 09:30。
+        let finished = local_ts(2026, 11, 27, 10, 0);
+        let next = next_trigger(&base, finished).unwrap();
+        assert_eq!(next, local_ts(2026, 11, 28, 9, 30));
+        // 周一到周五触发：基准周五 10:00，下一次是下周一 09:30。
+        base.weekdays = vec![0, 1, 2, 3, 4];
+        let finished = local_ts(2026, 11, 27, 10, 0); // 周五
+        let next = next_trigger(&base, finished).unwrap();
+        assert_eq!(next, local_ts(2026, 11, 30, 9, 30)); // 下周一
+        // 禁用后不触发。
+        base.enabled = false;
+        assert_eq!(next_trigger(&base, finished), None);
     }
 }

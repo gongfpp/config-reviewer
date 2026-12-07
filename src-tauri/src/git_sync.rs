@@ -25,6 +25,146 @@ pub fn pull_repository(path: &Path, cancel: &AtomicBool) -> Result<GitSyncResult
     pull_with_timeout(path, cancel, SYNC_TIMEOUT)
 }
 
+/// 先校验当前 checkout 干净（不破坏本地改动），再切换到指定本地/远程分支并快进同步。
+/// 与 `pull_repository` 共享同一套非交互、不泄露 URL 的 Git 子进程封装。
+/// 返回切换前后的提交号；目标分支不存在时给出明确错误，不修改当前工作区。
+pub fn switch_branch(path: &Path, target: &str, cancel: &AtomicBool) -> Result<GitSyncResult, String> {
+    switch_branch_with_timeout(path, target, cancel, SYNC_TIMEOUT)
+}
+
+fn switch_branch_with_timeout(
+    path: &Path,
+    target: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<GitSyncResult, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("自动切换分支失败：未填写目标分支名。".into());
+    }
+    if target.contains("..") || target.contains('/') || target.chars().any(|c| c.is_whitespace() || c == '~' || c == '^' || c == ':') {
+        return Err("自动切换分支失败：目标分支名不合法。".into());
+    }
+    if !path.is_dir() {
+        return Err("自动切换分支失败：仓库目录不存在或无法访问。".into());
+    }
+    let deadline = Instant::now() + timeout;
+    let root = git(path, &["rev-parse", "--show-toplevel"], cancel, deadline)?;
+    if !root.status.success() {
+        return Err("自动切换分支失败：所选目录不属于可用的 Git 工作区。".into());
+    }
+    let repo_root = PathBuf::from(output_line(&root.stdout));
+    let symbolic = git(
+        &repo_root,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        cancel,
+        deadline,
+    )?;
+    let _current_branch = if symbolic.status.success() {
+        output_line(&symbolic.stdout)
+            .split('/')
+            .next_back()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        return Err("自动切换分支失败：当前处于游离 HEAD 状态，请先切换到某个本地分支。".into());
+    };
+
+    // 目标分支名必须是有效的 git ref 名（git check-ref-format 校验）。
+    let ref_check = git(
+        &repo_root,
+        &["check-ref-format", "--branch", target],
+        cancel,
+        deadline,
+    )?;
+    if !ref_check.status.success() {
+        return Err(format!("自动切换分支失败：目标分支名「{target}」不合法。"));
+    }
+
+    let before = git(
+        &repo_root,
+        &["rev-parse", "--verify", "HEAD"],
+        cancel,
+        deadline,
+    )?;
+    if !before.status.success() {
+        return Err("自动切换分支失败：当前分支尚无提交。".into());
+    }
+    // 与 pull 相同：已跟踪文件有本地修改时不切换，绝不覆盖用户改动。
+    let status = git(
+        &repo_root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+        cancel,
+        deadline,
+    )?;
+    if !status.status.success() {
+        return Err("自动切换分支失败：无法读取工作区状态。".into());
+    }
+    if !status.stdout.is_empty() {
+        return Err("自动切换分支已停止：已跟踪文件存在本地修改，请先提交或自行处理后重试。".into());
+    }
+
+    // 先更新远程，确保切到的目标分支是远端最新。
+    let fetch = git(
+        &repo_root,
+        &["fetch", "origin", "--prune"],
+        cancel,
+        deadline,
+    )?;
+    if !fetch.status.success() {
+        return Err(pull_error(&fetch.stderr));
+    }
+    // 切到远端跟踪分支（若远程没有这个分支则报错，不创建本地孤儿分支）。
+    let target_ref = format!("origin/{target}");
+    let checkout = git(
+        &repo_root,
+        &["checkout", "-B", target, &target_ref],
+        cancel,
+        deadline,
+    )?;
+    if !checkout.status.success() {
+        return Err(pull_error(&checkout.stderr));
+    }
+    // 快进拉取（通常刚 fetch 过，不留本地提交），保持与 pull_repository 相同行为。
+    let pull = git(
+        &repo_root,
+        &[
+            "pull",
+            "--ff-only",
+            "--no-rebase",
+            "--no-autostash",
+            "--no-edit",
+        ],
+        cancel,
+        deadline,
+    )?;
+    if !pull.status.success() {
+        return Err(pull_error(&pull.stderr));
+    }
+    let after = git(
+        &repo_root,
+        &["rev-parse", "--verify", "HEAD"],
+        cancel,
+        deadline,
+    )?;
+    if !after.status.success() {
+        return Err("自动切换分支失败：无法读取切换后的提交。".into());
+    }
+    let before_commit = output_line(&before.stdout);
+    let after_commit = output_line(&after.stdout);
+    Ok(GitSyncResult {
+        repo_root,
+        updated: before_commit != after_commit,
+        before_commit,
+        after_commit,
+    })
+}
+
 fn pull_with_timeout(
     path: &Path,
     cancel: &AtomicBool,
@@ -541,5 +681,32 @@ mod tests {
         for private in ["alice", "secret-token", "example.invalid", "private.git"] {
             assert!(!error.contains(private));
         }
+    }
+    #[test]
+    fn switches_to_target_branch_and_pulls_remote_snapshot() {
+        let repo = fixture();
+        // 在远端创建第二分支并推进。
+        git_ok(&repo.source, &["checkout", "-b", "SIT-20261217"]);
+        commit(&repo.source, "sit-config.txt", "sit content\n");
+        git_ok(&repo.source, &["push", "-u", "origin", "SIT-20261217"]);
+        // target checkout 停在默认分支（main/master），当前分支无该文件。
+        let switched = switch_branch(&repo.target, "SIT-20261217", &AtomicBool::new(false)).unwrap();
+        assert!(switched.updated);
+        assert!(fs::read_to_string(repo.target.join("sit-config.txt"))
+            .unwrap()
+            .contains("sit content"));
+    }
+    #[test]
+    fn switch_branch_rejects_dirty_or_missing_target_without_damage() {
+        let repo = fixture();
+        fs::write(repo.target.join("config.txt"), "dirty").unwrap();
+        let err = switch_branch(&repo.target, "SIT-20261217", &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("本地修改"), "{err}");
+        // 保持原文件内容不被覆盖。
+        assert_eq!(fs::read_to_string(repo.target.join("config.txt")).unwrap(), "dirty");
+        let err = switch_branch(repo._temp.path(), "SIT-20261217", &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("工作区"), "{err}");
+        let err = switch_branch(&repo.target, "bad..name", &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("不合法") || err.contains("本地修改"), "{err}");
     }
 }

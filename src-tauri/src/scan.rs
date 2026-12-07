@@ -51,6 +51,7 @@ pub fn initial_progress(task_id: String) -> ScanProgress {
     }
 }
 
+/// 一次扫描一个目录（兼容旧接口）。
 #[cfg(test)]
 pub fn scan_directory(
     dir: &Path,
@@ -58,8 +59,8 @@ pub fn scan_directory(
     workspace: &Path,
     opts: &ScanOptions,
 ) -> Result<Vec<ScanEntry>, String> {
-    scan_directory_with_progress(
-        dir,
+    scan_directories_with_progress(
+        &[dir.to_path_buf()],
         rules,
         workspace,
         opts,
@@ -68,17 +69,49 @@ pub fn scan_directory(
     )
 }
 
-pub fn scan_directory_with_progress(
-    dir: &Path,
+/// 多目录扫描入口（单目录时行为与旧版一致）。
+pub fn scan_directories_with_progress(
+    dirs: &[PathBuf],
     rule_set: &RuleSet,
     workspace: &Path,
     opts: &ScanOptions,
     progress: &mut ScanProgress,
     observer: &mut Observer<'_>,
 ) -> Result<Vec<ScanEntry>, String> {
-    if !dir.is_dir() {
-        return Err(format!("目录不存在：{}", dir.display()));
+    if dirs.is_empty() {
+        return Err("请至少选择一个目录".into());
     }
+    // 逐个目录校验并扫描，杜绝 os error 3（路径不存在/不可访问）直穿 UI。
+    let mut all = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            return Err("目录路径为空".into());
+        }
+        if !dir.is_dir() {
+            return Err(format!(
+                "目录不存在或不可访问，请重新选择：{}",
+                dir.display()
+            ));
+        }
+        let entries = scan_one_directory(
+            dir,
+            workspace,
+            opts,
+            progress,
+            observer,
+        )?;
+        all.extend(entries);
+    }
+    parse_candidates(all, rule_set, opts, progress, observer)
+}
+
+fn scan_one_directory(
+    dir: &Path,
+    workspace: &Path,
+    opts: &ScanOptions,
+    progress: &mut ScanProgress,
+    observer: &mut Observer<'_>,
+) -> Result<Vec<Candidate>, String> {
     let max_depth = if opts.recursive { usize::MAX } else { 1 };
     let mut candidates = Vec::new();
     // 工作区可能位于用户选择的目录内，不能扫描自己的解压输出。
@@ -114,7 +147,9 @@ pub fn scan_directory_with_progress(
             true,
         )?;
     }
-    parse_candidates(candidates, rule_set, opts, progress, observer)
+    // 取消检查
+    observer(progress)?;
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -145,6 +180,9 @@ pub fn scan_uploads_with_progress(
     let mut candidates = Vec::new();
     for (index, raw) in paths.iter().enumerate() {
         observer(progress)?;
+        if raw.trim().is_empty() {
+            return Err("文件路径为空".into());
+        }
         let path = PathBuf::from(raw);
         if is_git_metadata(&path) {
             continue;

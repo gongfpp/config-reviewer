@@ -1,4 +1,4 @@
-﻿# 在 Windows 构建成功后生成可导入内网的完整压缩包和哈希清单。
+# 在 Windows 构建成功后生成可导入内网的完整压缩包和哈希清单。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
@@ -15,8 +15,12 @@ Copy-Item (Join-Path $root 'docs/third-party') (Join-Path $stage 'third-party') 
 Copy-Item (Join-Path $root 'docs/intranet-deployment.md') (Join-Path $stage '安装与兼容性说明.md')
 Copy-Item (Join-Path $root 'scripts/check-intranet.ps1') $stage
 Copy-Item (Join-Path $root 'docs/compatibility-audit.md') $stage
+# 附带源码包：内网 agent 拿到一个压缩包即可二次开发，无需另找源码。
+$sourceZip = Join-Path $stage "ConfigReviewer-$version-source.zip"
+git -C $root archive --format=zip -o $sourceZip HEAD
+if (-not (Test-Path $sourceZip)) { throw 'Source archive generation failed.' }
 $metadata = if (Test-Path (Join-Path $root '.build-source.json')) { Get-Content (Join-Path $root '.build-source.json') -Raw | ConvertFrom-Json } else { @{ source_commit = 'unknown' } }
-$buildInfo = @{ version = $version; source_commit = $metadata.source_commit; platform = 'Windows x64'; webview_install_mode = 'offlineInstaller'; msvc_crt = 'static'; code_signed = $false }
+$buildInfo = @{ version = $version; source_commit = $metadata.source_commit; platform = 'Windows x64'; webview_install_mode = 'offlineInstaller'; msvc_crt = 'static'; code_signed = $false; source_archive = "ConfigReviewer-$version-source.zip" }
 $buildInfo | ConvertTo-Json | Set-Content (Join-Path $stage 'build-info.json') -Encoding utf8
 $hashes = Get-ChildItem $stage -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object FullName | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.FullName.Substring($stage.Length + 1).Replace('\', '/'))" }
 $hashes | Set-Content (Join-Path $stage 'SHA256SUMS.txt') -Encoding utf8

@@ -88,6 +88,7 @@ pub fn run() {
             commands::has_api_key,
             commands::clear_api_key,
             commands::scan_directory,
+            commands::scan_directories,
             commands::scan_uploads,
             commands::scan_text,
             commands::cancel_scan,

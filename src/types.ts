@@ -59,6 +59,7 @@ export interface ScanResult {
   task_id: string;
   source_type: string;
   source_ref: string;
+  source_dirs: string[];
   total_files: number;
   matched_files: number;
   total_bytes: number;
@@ -259,6 +260,10 @@ export interface ScheduleConfig {
   git_pull: boolean;
   only_changed: boolean;
   rule_set_id: string;
+  time_of_day: string;
+  weekdays: number[];
+  auto_switch_branch: boolean;
+  target_branch: string;
 }
 
 export interface ScheduleRun {
