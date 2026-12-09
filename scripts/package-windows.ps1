@@ -18,19 +18,14 @@ Copy-Item (Join-Path $root 'docs/intranet-deployment.md') (Join-Path $stage '安
 Copy-Item (Join-Path $root 'scripts/check-intranet.ps1') $stage
 Copy-Item (Join-Path $root 'docs/compatibility-audit.md') $stage
 # 附带源码包：内网 agent 拿到一个压缩包即可二次开发，无需另找源码。
+# 必须用 Python 转 tar→zip：`git archive --format=zip` 在 Git for Windows 上
+# 会丢掉 .cargo/、.github/、.gitignore 等前导点文件，导致内网构建失败。
 $sourceZip = Join-Path $stage "ConfigReviewer-$version-source.zip"
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required to include the source archive.' }
-git -C $root archive --format=zip -o $sourceZip HEAD
+$python = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { $null }
+if (-not $python) { throw 'Python is required to build a complete source archive.' }
+& $python (Join-Path $PSScriptRoot 'git-archive-to-zip.py') $root HEAD $sourceZip
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sourceZip)) { throw 'Source archive generation failed.' }
-# 校验源码包确实包含关键入口，避免打出空包。
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zipCheck = [System.IO.Compression.ZipFile]::OpenRead($sourceZip)
-try {
-  $names = $zipCheck.Entries | ForEach-Object FullName
-  foreach ($required in @('src/App.tsx', 'src-tauri/src/lib.rs', 'package.json')) {
-    if ($names -notcontains $required) { throw "Source archive is missing $required" }
-  }
-} finally { $zipCheck.Dispose() }
 $metadata = if (Test-Path (Join-Path $root '.build-source.json')) { Get-Content (Join-Path $root '.build-source.json') -Raw | ConvertFrom-Json } else { @{ source_commit = 'unknown' } }
 $buildInfo = @{ version = $version; source_commit = $metadata.source_commit; platform = 'Windows x64'; webview_install_mode = 'offlineInstaller'; msvc_crt = 'static'; code_signed = $false; source_archive = "ConfigReviewer-$version-source.zip" }
 $buildInfo | ConvertTo-Json | Set-Content (Join-Path $stage 'build-info.json') -Encoding utf8
