@@ -82,8 +82,23 @@ pub fn scan_directories_with_progress(
         return Err("请至少选择一个目录".into());
     }
     // 逐个目录校验并扫描，杜绝 os error 3（路径不存在/不可访问）直穿 UI。
+    let multiple = dirs.len() > 1;
+    // 多目录前缀：序号 + 目录名。序号保证不同盘符下同名目录也不会冲突，
+    // 目录名让用户能看出文件来自哪个仓库。
+    let stems: Vec<String> = dirs
+        .iter()
+        .enumerate()
+        .map(|(index, d)| {
+            let name = d
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("dir{}", index + 1));
+            format!("{}-{}", index + 1, name)
+        })
+        .collect();
     let mut all = Vec::new();
-    for dir in dirs {
+    for (index, dir) in dirs.iter().enumerate() {
         if dir.as_os_str().is_empty() {
             return Err("目录路径为空".into());
         }
@@ -93,13 +108,21 @@ pub fn scan_directories_with_progress(
                 dir.display()
             ));
         }
-        let entries = scan_one_directory(
+        let mut entries = scan_one_directory(
             dir,
             workspace,
             opts,
             progress,
             observer,
         )?;
+        // 多目录时不同仓库可能含相同相对路径。加目录名前缀保证条目 path 唯一，
+        // 否则前端列表 key 会冲突、增量评审会把两个文件当成同一个。
+        if multiple {
+            let prefix = &stems[index];
+            for candidate in &mut entries {
+                candidate.display = format!("{prefix}/{}", candidate.display);
+            }
+        }
         all.extend(entries);
     }
     parse_candidates(all, rule_set, opts, progress, observer)

@@ -443,6 +443,11 @@ export default function App() {
       change_status: e.change_status,
     }));
 
+  // 多目录用排序后的绝对路径串做来源标识；单目录沿用后端给的 source_ref。
+  // 评审与历史保存必须用同一个值，否则增量基线查询永远匹配不上。
+  const scanSourceRef = (s: ScanResult) =>
+    (s.source_dirs?.length ?? 0) > 1 ? [...s.source_dirs].sort().join("; ") : s.source_ref;
+
   const runRequest = async (files: ReviewFileInput[], useIncremental = false) => {
     if (!scan || !appConfig) throw new Error("任务未就绪");
     if (activeSchedule) throw new Error("定时任务正在运行，请等待完成或到定时任务页面取消。");
@@ -468,7 +473,7 @@ export default function App() {
       output_format: appConfig.output_format,
       retry_count: appConfig.retry_count,
       source_type: scan.source_type,
-      source_ref: scan.source_ref,
+      source_ref: scanSourceRef(scan),
       current_paths: scan.entries.filter((entry) => entry.matched).map((entry) => entry.path),
       rule_set_id: scan.rule_set.id,
       incremental: useIncremental,
@@ -480,9 +485,8 @@ export default function App() {
     if (!scan || !ruleSet) return;
     if (summary.results.length === 0 && !summary.diff) return;
     // 多目录扫描用分号连接绝对路径，保证历史可读且可回填重评。
-    const sourceRef = (scan.source_dirs?.length ?? 0) > 1
-      ? scan.source_dirs.join("; ")
-      : scan.source_ref;
+    // 排序后拼接，避免同一组目录因选择顺序不同产生不同签名导致增量基线失效。
+    const sourceRef = scanSourceRef(scan);
     await api.saveTask({
       sourceType: scan.source_type,
       sourceRef,
@@ -1472,7 +1476,13 @@ export default function App() {
                       <td>{formatTime(h.created_at)}</td>
                       <td>
                         {h.source_type === "scheduled" ? "定时任务 · " : h.source_type === "dir" ? "目录 · " : h.source_type === "text" ? "文本 · " : "文件 · "}
-                        {h.source_ref}
+                        {(() => {
+                          // 多目录来源是长路径串，列表里截断显示，完整值放 title。
+                          const parts = h.source_ref.split("; ").filter(Boolean);
+                          if (parts.length <= 1) return h.source_ref;
+                          const label = `${parts.length} 个目录：${parts.map((p) => p.split(/[\\/]/).filter(Boolean).pop() ?? p).join("、")}`;
+                          return <span className="path" title={h.source_ref}>{label}</span>;
+                        })()}
                       </td>
                       <td>
                         {h.systems.map((s) => (
@@ -1507,7 +1517,7 @@ export default function App() {
             {historyDetail && (
               <div className="panel" style={{ marginTop: 15 }}>
                 <div className="panel-head">
-                  <h2>任务详情 · {historyDetail.summary.source_ref}</h2>
+                  <h2 title={historyDetail.summary.source_ref}>任务详情 · {historyDetail.summary.source_ref.split("; ").filter(Boolean).length > 1 ? `${historyDetail.summary.source_ref.split("; ").filter(Boolean).length} 个目录` : historyDetail.summary.source_ref}</h2>
                   <div className="right">
                     <button className="btn btn-sm" onClick={() => exportExcelOf(historyDetail.files, new Map())}>
                       导出 Excel

@@ -283,7 +283,11 @@ async fn run_scan(
                     let source_ref = if dirs.len() == 1 {
                         dirs[0].to_string_lossy().to_string()
                     } else {
-                        format!("{} 个目录", dirs.len())
+                        // 排序后拼接，保证同一组目录换选择顺序也得到同一来源标识，
+                        // 增量评审的历史基线才能正确命中。
+                        let mut sorted = source_dirs.clone();
+                        sorted.sort();
+                        sorted.join("; ")
                     };
                     ("dir", source_ref, entries, source_dirs)
                 }

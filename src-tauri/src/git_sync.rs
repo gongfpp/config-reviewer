@@ -119,18 +119,47 @@ fn switch_branch_with_timeout(
     if !fetch.status.success() {
         return Err(pull_error(&fetch.stderr));
     }
-    // 切到远端跟踪分支（若远程没有这个分支则报错，不创建本地孤儿分支）。
+    // 切到远端跟踪分支。不用 `-B`：它会强制重置本地同名分支，丢弃用户未推送的提交。
+    // 已存在本地分支时只允许快进；不存在时才创建跟踪分支。
     let target_ref = format!("origin/{target}");
-    let checkout = git(
+    let exists = git(
         &repo_root,
-        &["checkout", "-B", target, &target_ref],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{target}"),
+        ],
         cancel,
         deadline,
     )?;
-    if !checkout.status.success() {
-        return Err(pull_error(&checkout.stderr));
+    if exists.status.success() {
+        let checkout = git(&repo_root, &["checkout", target], cancel, deadline)?;
+        if !checkout.status.success() {
+            return Err(pull_error(&checkout.stderr));
+        }
+        // 本地分支已存在：只允许快进，分叉或领先时停止，不覆盖用户的本地提交。
+        let merge = git(
+            &repo_root,
+            &["merge", "--ff-only", &target_ref],
+            cancel,
+            deadline,
+        )?;
+        if !merge.status.success() {
+            return Err(pull_error(&merge.stderr));
+        }
+    } else {
+        let checkout = git(
+            &repo_root,
+            &["checkout", "-b", target, "--track", &target_ref],
+            cancel,
+            deadline,
+        )?;
+        if !checkout.status.success() {
+            return Err(pull_error(&checkout.stderr));
+        }
     }
-    // 快进拉取（通常刚 fetch 过，不留本地提交），保持与 pull_repository 相同行为。
+    // 快进拉取，保持与 pull_repository 相同行为。
     let pull = git(
         &repo_root,
         &[
@@ -695,6 +724,35 @@ mod tests {
         assert!(fs::read_to_string(repo.target.join("sit-config.txt"))
             .unwrap()
             .contains("sit content"));
+    }
+    #[test]
+    fn switch_branch_never_discards_local_commits_on_target_branch() {
+        let repo = fixture();
+        git_ok(&repo.source, &["checkout", "-b", "SIT-20261217"]);
+        commit(&repo.source, "sit-config.txt", "remote\n");
+        git_ok(&repo.source, &["push", "-u", "origin", "SIT-20261217"]);
+        // 本地 target 分支上先制造一个未推送提交，然后远端再前进，形成分叉。
+        git_ok(&repo.target, &["checkout", "-b", "SIT-20261217"]);
+        commit(&repo.target, "local-only.txt", "local\n");
+        let local_head = Command::new("git")
+            .current_dir(&repo.target)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        commit(&repo.source, "remote-2.txt", "remote2\n");
+        git_ok(&repo.source, &["push"]);
+        let error = switch_branch(&repo.target, "SIT-20261217", &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("分叉") || error.contains("快进"), "{error}");
+        // 本地提交必须还在，不能被 -B 静默丢弃。
+        let after = Command::new("git")
+            .current_dir(&repo.target)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(local_head, after, "本地提交被覆盖");
+        assert!(repo.target.join("local-only.txt").exists());
     }
     #[test]
     fn switch_branch_rejects_dirty_or_missing_target_without_damage() {

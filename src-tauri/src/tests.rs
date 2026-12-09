@@ -1524,7 +1524,7 @@ fn large_directory_and_multiple_uploads_have_exact_counts_without_git_metadata()
     }
     let mut progress = scan::initial_progress("directory".into());
     let entries = scan::scan_directories_with_progress(
-        &[dir.clone()],
+        std::slice::from_ref(&dir),
         &rules::default_rule_sets()[0],
         &temp.path().join("work"),
         &opts(),
@@ -1667,4 +1667,29 @@ fn old_config_file_limit_is_ignored_and_not_saved_again() {
     assert_eq!(saved["max_file_mb"], value["max_file_mb"]);
     value["max_files"] = serde_json::json!(0);
     assert!(serde_json::from_value::<config::AppConfig>(value).is_ok());
+}
+
+#[test]
+fn multi_directory_scan_keeps_paths_unique_across_repos() {
+    // 两个仓库里都有同名的 config/apollo.json，扫描后 path 必须可区分，
+    // 否则前端 key 冲突、增量评审会互相覆盖。
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    for repo in [&repo_a, &repo_b] {
+        std::fs::create_dir_all(repo.join("config")).unwrap();
+        std::fs::write(repo.join("config/apollo.json"), "{\"timeout\":30}").unwrap();
+    }
+    let entries = scan::scan_directories_with_progress(
+        &[repo_a, repo_b],
+        &rules::default_rule_sets()[0],
+        &temp.path().join("work"),
+        &opts(),
+        &mut scan::initial_progress("dup".into()),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 2);
+    let paths: std::collections::HashSet<_> = entries.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(paths.len(), 2, "同名文件路径重复：{:?}", entries.iter().map(|e| &e.path).collect::<Vec<_>>());
 }

@@ -136,9 +136,14 @@ fn next_trigger(config: &ScheduleConfig, finished: i64) -> Option<i64> {
                 continue;
             }
         }
-        let candidate = chrono::Local
+        // 夏令时跳变时本地时刻可能不存在（single() 返回 None），跳过当天继续找，
+        // 不能因为个别日期无解而让整个计划静默停止。
+        let Some(candidate) = chrono::Local
             .from_local_datetime(&day.and_hms_opt(hour, minute, 0)?)
-            .single()?;
+            .single()
+        else {
+            continue;
+        };
         let ts = candidate.timestamp_millis();
         if ts > finished {
             return Some(ts);

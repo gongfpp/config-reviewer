@@ -25,6 +25,15 @@ export default function Schedules({ jobs, error, ruleSets, defaultRuleSet, busy,
     finally { setWorking(false); }
   };
   const edit = (patch: Partial<ScheduleConfig>) => setDraft(d => d ? { ...d, ...patch } : d);
+  // 老版本任务可能缺少新字段（后端有 serde default，但这里再兜底一次，
+  // 避免 undefined 进入受控输入或数组方法）。
+  const normalize = (c: ScheduleConfig): ScheduleConfig => ({
+    ...c,
+    time_of_day: c.time_of_day ?? "",
+    weekdays: c.weekdays ?? [],
+    auto_switch_branch: c.auto_switch_branch ?? false,
+    target_branch: c.target_branch ?? "",
+  });
   const newJob = () => {
     setActionError(""); setNotice("");
     setDraft({ id: crypto.randomUUID(), name: "定期配置评审", directory: "", interval_minutes: 60, enabled: true, git_pull: true, only_changed: true, rule_set_id: defaultRuleSet, time_of_day: "", weekdays: [], auto_switch_branch: false, target_branch: "" });
@@ -85,7 +94,7 @@ export default function Schedules({ jobs, error, ruleSets, defaultRuleSet, busy,
           <div className="schedule-actions">
             {running ? <button className="btn" disabled={working} onClick={() => void act(() => api.cancelSchedule(c.id), "已请求取消；正在结束当前步骤。")} >取消本次</button> : <button className="btn btn-primary" disabled={working || active || busy} onClick={() => void act(async () => { await beforeSave(); await api.runScheduleNow(c.id); })}>立即执行</button>}
             <button className="btn" disabled={working || running} onClick={() => void act(() => api.saveSchedule({ ...c, enabled: !c.enabled }), c.enabled ? "已暂停定时执行。" : "已启用定时执行。")}>{c.enabled ? "暂停" : "启用"}</button>
-            <button className="btn" disabled={working || running} onClick={() => { setDraft({ ...c }); setActionError(""); }}>编辑</button>
+            <button className="btn" disabled={working || running} onClick={() => { setDraft(normalize(c)); setActionError(""); }}>编辑</button>
             {r?.history_id && <button className="btn" onClick={() => openHistory(r.history_id!)}>查看本次报告</button>}
             <span className="spacer" />
             {deleteId === c.id ? <><span>删除此任务？历史报告会保留。</span><button className="btn danger" disabled={working || running} onClick={() => void act(async () => { await api.deleteSchedule(c.id); setDeleteId(""); if (draft?.id === c.id) setDraft(null); })}>确认删除</button><button className="btn" onClick={() => setDeleteId("")}>保留</button></> : <button className="link" disabled={working || running} onClick={() => setDeleteId(c.id)}>删除</button>}
