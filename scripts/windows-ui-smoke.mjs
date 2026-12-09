@@ -377,6 +377,10 @@ try {
   await scanInputs();
   const requestsBeforeCancel = requestCount;
   await page.getByRole('button', { name: '下一步：评审配置 →', exact: true }).click();
+  // 本用例验证「取消评审」，必须确保文件真的会送到网关。默认的增量评审
+  // 在重复扫描同一目录时会复用上次结果、跳过模型调用，这里显式关闭。
+  const incrementalToggle = page.getByLabel('仅重新评审有变化的文件', { exact: true });
+  if (await incrementalToggle.count() && await incrementalToggle.isChecked()) await incrementalToggle.uncheck();
   await page.getByRole('button', { name: '开始评审', exact: true }).click();
   await page.getByRole('button', { name: '确认并开始', exact: true }).click();
   await page.getByRole('button', { name: '取消评审', exact: true }).waitFor();
