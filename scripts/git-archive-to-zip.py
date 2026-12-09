@@ -13,12 +13,19 @@ import tarfile
 import zipfile
 
 repo, ref, output = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = subprocess.check_output(["git", "-C", repo, "archive", "--format=tar", ref])
 output = pathlib.Path(output)
 output.parent.mkdir(parents=True, exist_ok=True)
 
+# 直接把 tar 写到临时文件：Windows 上通过 stdout 捕获二进制会被文本模式
+# 改写行尾，导致 tarfile 读取失败。
+tar_path = output.with_suffix(".raw.tar")
+subprocess.run(
+    ["git", "-C", repo, "archive", "--format=tar", "--output", str(tar_path), ref],
+    check=True,
+)
+
 count = 0
-with tarfile.open(fileobj=io.BytesIO(raw)) as tar, \
+with tarfile.open(tar_path) as tar, \
         zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for member in tar:
         if not member.isfile():
@@ -26,6 +33,7 @@ with tarfile.open(fileobj=io.BytesIO(raw)) as tar, \
         data = tar.extractfile(member).read()
         z.writestr(member.name.replace("\\", "/"), data)
         count += 1
+tar_path.unlink(missing_ok=True)
 
 # 自校验：必须是完整源码，含带点目录。
 with zipfile.ZipFile(output) as z:
