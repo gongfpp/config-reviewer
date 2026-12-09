@@ -97,21 +97,29 @@ pub fn scan_directories_with_progress(
             format!("{}-{}", index + 1, name)
         })
         .collect();
+    // 先集中校验所有目录，一次性列出无效项，避免用户逐个试错。
+    let mut problems: Vec<String> = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            problems.push("（空路径）".into());
+        } else if !dir.is_dir() {
+            problems.push(dir.display().to_string());
+        }
+    }
+    if !problems.is_empty() {
+        return Err(format!(
+            "{} 个目录不存在或不可访问，请重新选择：{}",
+            problems.len(),
+            problems.join("；")
+        ));
+    }
     let mut all = Vec::new();
     for (index, dir) in dirs.iter().enumerate() {
-        if dir.as_os_str().is_empty() {
-            return Err("目录路径为空".into());
-        }
-        if !dir.is_dir() {
-            return Err(format!(
-                "目录不存在或不可访问，请重新选择：{}",
-                dir.display()
-            ));
-        }
         let mut entries = scan_one_directory(
             dir,
             workspace,
             opts,
+            all.len(),
             progress,
             observer,
         )?;
@@ -132,6 +140,7 @@ fn scan_one_directory(
     dir: &Path,
     workspace: &Path,
     opts: &ScanOptions,
+    discovered_base: usize,
     progress: &mut ScanProgress,
     observer: &mut Observer<'_>,
 ) -> Result<Vec<Candidate>, String> {
@@ -165,6 +174,7 @@ fn scan_one_directory(
             workspace,
             opts,
             &mut candidates,
+            discovered_base,
             progress,
             observer,
             true,
@@ -219,12 +229,14 @@ pub fn scan_uploads_with_progress(
             .to_string_lossy()
             .to_string();
         let start = candidates.len();
+        // candidates 在上传场景是全局的，discovered_base 传 0 即得全局已发现数。
         discover(
             &path,
             &name,
             workspace,
             opts,
             &mut candidates,
+            0,
             progress,
             observer,
             false,
@@ -253,6 +265,7 @@ fn discover(
     workspace: &Path,
     opts: &ScanOptions,
     candidates: &mut Vec<Candidate>,
+    discovered_base: usize,
     progress: &mut ScanProgress,
     observer: &mut Observer<'_>,
     stable_display: bool,
@@ -269,14 +282,13 @@ fn discover(
             path.file_stem().unwrap_or_default().to_string_lossy()
         );
         progress.phase = "extract".into();
-        let base_count = candidates.len();
         let extracted = extract_zip_with_progress(
             path,
             &workspace.join(&namespace),
             opts,
             &mut |name, count, total| {
                 progress.current = format!("{rel} / {name}");
-                progress.discovered = base_count + count;
+                progress.discovered = discovered_base + count;
                 progress.extract_processed = count;
                 progress.extract_total = total;
                 observer(progress)
@@ -301,7 +313,8 @@ fn discover(
             display: rel.into(),
         });
     }
-    progress.discovered = candidates.len();
+    // candidates 是本次调用范围内的列表，加上外部基数才是全局已发现数。
+    progress.discovered = discovered_base + candidates.len();
     observer(progress)
 }
 

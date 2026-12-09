@@ -1693,3 +1693,32 @@ fn multi_directory_scan_keeps_paths_unique_across_repos() {
     let paths: std::collections::HashSet<_> = entries.iter().map(|e| e.path.clone()).collect();
     assert_eq!(paths.len(), 2, "同名文件路径重复：{:?}", entries.iter().map(|e| &e.path).collect::<Vec<_>>());
 }
+
+#[test]
+fn multi_directory_progress_counts_all_files_not_just_last_directory() {
+    // discovered 会被当作 total_files 展示；多目录时必须累加，不能只算最后一个目录。
+    let temp = tempfile::tempdir().unwrap();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    for i in 0..3 {
+        std::fs::write(repo_a.join(format!("a{i}.txt")), "x").unwrap();
+    }
+    for i in 0..5 {
+        std::fs::write(repo_b.join(format!("b{i}.txt")), "x").unwrap();
+    }
+    let mut progress = scan::initial_progress("multi".into());
+    let entries = scan::scan_directories_with_progress(
+        &[repo_a, repo_b],
+        &rules::default_rule_sets()[0],
+        &temp.path().join("work"),
+        &opts(),
+        &mut progress,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 8);
+    assert_eq!(progress.discovered, 8, "多目录 discovered 应累加");
+    assert_eq!(progress.total, Some(8));
+}

@@ -13,7 +13,7 @@
   <a href="prototypes/reviewer-desktop/index.html">界面设计原型</a>
 </p>
 
-以下为 Windows 已安装版 0.1.5 的真实运行截图，使用虚构文件与本地模拟模型服务。桌面界面、Git 拉取、文件处理和历史保存均由实际应用执行；截图不代表真实内网模型的评审质量。
+以下为 Windows 已安装版的真实运行截图，使用虚构文件与本地模拟模型服务。桌面界面、Git 拉取、文件处理和历史保存均由实际应用执行；截图不代表真实内网模型的评审质量。
 
 ![配置评审台 Windows 运行界面：两个文件评审完成，按模块展示结论并保存历史](docs/images/windows-review-results.png)
 
@@ -38,7 +38,7 @@ npm run check:rust     # Rust 检查
 cargo test --locked --manifest-path src-tauri/Cargo.toml # 回归测试
 ```
 
-Windows 离线安装包在 public 构建仓库 [`config-reviewer-builds`](https://github.com/gongfpp/config-reviewer-builds) 由 GitHub Actions 构建，内置完整 WebView2 离线安装器，并静态链接 MSVC CRT。交付物是 `ConfigReviewer-0.1.5-windows-x64-offline.zip`，含安装 EXE、独立主程序 EXE、安装说明、环境检查脚本及 SHA256 清单。运行端无需 Node、Rust、Office 或外网连接。源码仓库公开后，原有一次性 AES-GCM 构建输入流程继续可用。
+Windows 离线安装包在 public 构建仓库 [`config-reviewer-builds`](https://github.com/gongfpp/config-reviewer-builds) 由 GitHub Actions 构建，内置完整 WebView2 离线安装器，并静态链接 MSVC CRT。交付物是 `ConfigReviewer-<版本>-windows-x64-offline.zip`，含安装 EXE、独立主程序 EXE、**完整源码包**、安装说明、环境检查脚本及 SHA256 清单。源码包让内网 agent 拿到一个压缩包即可二次开发。运行端无需 Node、Rust、Office 或外网连接。源码仓库公开后，原有一次性 AES-GCM 构建输入流程继续可用。
 
 源码提交并通过本地检查后，可运行 `python3 scripts/dispatch-public-build.py`（需要已登录的 `gh` 与 Python `cryptography`）派发 public Windows 构建。脚本拒绝脏工作区，安装包构建使用每次独立的密钥；共用密钥的开发包构建拒绝重叠运行。密钥仅通过 stdin 写入仓库 Secret；交付完成后删除临时输入和 Secret。Windows UI 验收依赖由 `scripts/package.json` 单独固定，不进入运行端。
 
@@ -63,6 +63,17 @@ Windows 离线安装包在 public 构建仓库 [`config-reviewer-builds`](https:
 - [x] 评审模块集中管理：名称、颜色、文件匹配、输入说明、评审要求、输出格式与补充要求；内置规范可恢复
 - [x] 配置持久化、API Key 通过系统凭据库加密（Windows 凭据管理器 / macOS Keychain）
 - [x] Windows 安装包 CI
+- [x] 离线交付包内附完整源码，内网可就地二次开发
+
+## 1.0 版本要点
+
+1.0 在多仓库与定时能力上做了完整性收敛，主要变化：
+
+- **多仓库批量评审**：一次多选多个本地目录/仓库，合并扫描后统一评审；不同仓库的同名文件互不冲突，每轮结果都可追溯来源目录。
+- **定时任务到点启动**：可设「每天 HH:MM」触发并限定星期；不设时刻则沿用按间隔执行。执行前可选自动切换到指定 Git 分支（如 `SIT-20261217`），避免扫到旧分支内容。
+- **切换分支安全**：本地同名分支已有未推送提交时只允许快进，分叉即停止并说明原因，不会丢弃用户的提交。
+- **目录问题定位**：目录不存在时一次性列出全部无效路径，不再出现 `os error 3`。
+- **交付带源码**：Windows 离线压缩包内含 `ConfigReviewer-<版本>-source.zip`，内网 agent 可直接解压改造。
 
 ## 尚未确定的事实输入
 

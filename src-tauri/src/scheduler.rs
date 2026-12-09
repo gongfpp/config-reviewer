@@ -236,6 +236,11 @@ fn validate(config: &mut ScheduleConfig, app_config: &AppConfig) -> Result<(), S
     if config.weekdays.iter().any(|d| *d > 6) {
         return Err("星期取值需为 0（周一）到 6（周日）".into());
     }
+    // 只选了星期几却没填时刻时，触发逻辑会退回按间隔执行并静默忽略星期，
+    // 这里直接拒绝，避免用户以为设置生效。
+    if config.time_of_day.is_empty() && !config.weekdays.is_empty() {
+        return Err("填写了每周触发日时，也必须填写每天的触发时刻".into());
+    }
     if config.auto_switch_branch {
         if !config.git_pull {
             return Err("自动切换分支需要同时开启 Git 拉取".into());
@@ -661,6 +666,13 @@ async fn execute(
         });
     }
     check_cancel(cancel)?;
+    // 切换分支后，用户配置的子目录可能在新分支不存在，提前给出明确原因。
+    if job.config.git_pull && !Path::new(&job.config.directory).is_dir() {
+        return Err(format!(
+            "资料目录在更新后的分支中不存在：{}。请检查目录配置或目标分支内容。",
+            job.config.directory
+        ));
+    }
     let workspace = state
         .workspace_root
         .with_file_name("scheduled-workspace")

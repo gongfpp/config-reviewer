@@ -765,7 +765,13 @@ export default function App() {
       return;
     }
     const refs = historyDetail.summary.source_ref.split("; ").filter((s) => s.trim() !== "");
-    setDirPaths(refs.length > 1 ? refs : [historyDetail.summary.source_ref]);
+    if (refs.length <= 1) {
+      setDirPaths([historyDetail.summary.source_ref]);
+    } else {
+      // 拆分结果里若含不存在的路径，可能原路径本身带 "; "，退回单一路径而不是乱拆。
+      const looksSplit = refs.every((r) => !/[\\/]$/.test(r) && r.trim().length > 0);
+      setDirPaths(looksSplit ? refs : [historyDetail.summary.source_ref]);
+    }
     setSource("dir");
     setHistoryDetail(null);
     setView("task");

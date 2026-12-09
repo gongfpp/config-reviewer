@@ -51,7 +51,17 @@ export default function Schedules({ jobs, error, ruleSets, defaultRuleSet, busy,
     {notice && <div className="schedule-message" role="status">{notice}</div>}
     {draft && <form className="panel schedule-editor" onSubmit={e => {
       e.preventDefault();
-      void act(async () => { await beforeSave(); await api.saveSchedule(draft); setDraft(null); }, "任务已保存；到时自动执行，也可以点击「立即执行」。");
+      void act(async () => {
+        await beforeSave();
+        // 没填时刻时不要带星期，避免后端因「有星期无时刻」拒绝保存。
+        await api.saveSchedule({
+          ...draft,
+          weekdays: draft.time_of_day ? draft.weekdays : [],
+          auto_switch_branch: draft.git_pull ? draft.auto_switch_branch : false,
+          target_branch: draft.git_pull && draft.auto_switch_branch ? draft.target_branch : "",
+        });
+        setDraft(null);
+      }, "任务已保存；到时自动执行，也可以点击「立即执行」。");
     }}>
       <div className="panel-head"><h2>{jobs.some(j => j.config.id === draft.id) ? "编辑定时任务" : "新建定时任务"}</h2></div>
       <fieldset disabled={working} className="panel-body">
