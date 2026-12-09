@@ -99,7 +99,10 @@ async function saveModule() {
 async function scanInputs() {
   await page.getByRole('button', { name: /新建评审/ }).click();
   await page.getByRole('button', { name: '扫描本地目录', exact: true }).click();
-  await page.locator('input[placeholder*="2026Q3-mixed"]').fill(inputs);
+  // 目录选择改为多选后，测试通过「粘贴路径」输入框注入目录，再点添加。
+  await page.locator('input[placeholder*="也可直接粘贴路径"]').fill(inputs);
+  await page.getByRole('button', { name: '添加', exact: true }).click();
+  await page.locator('.preview-box').getByText(inputs, { exact: false }).first().waitFor();
   await page.getByRole('button', { name: '下一步：扫描解析 →', exact: true }).click();
   for (const filename of [docName, textName]) {
     const row = page.getByRole('row').filter({ has: page.getByText(filename, { exact: true }) });
@@ -172,7 +175,8 @@ async function verifyLargeScan() {
   const baseline = requestCount;
   await page.getByRole('button', { name: /新建评审/ }).click();
   await page.getByRole('button', { name: '扫描本地目录', exact: true }).click();
-  await page.locator('input[placeholder*="2026Q3-mixed"]').fill(largeInputs);
+  await page.locator('input[placeholder*="也可直接粘贴路径"]').fill(largeInputs);
+  await page.getByRole('button', { name: '添加', exact: true }).click();
   await page.getByRole('button', { name: '下一步：扫描解析 →', exact: true }).click();
   await page.getByText('命中 805 / 805', { exact: true }).waitFor({ timeout: 60000 });
   await page.getByText('第 1 / 9 页 · 共 805 个文件', { exact: true }).waitFor();

@@ -123,6 +123,7 @@ export default function App() {
   const [source, setSource] = useState<"upload" | "dir" | "text">("upload");
   const [uploadPaths, setUploadPaths] = useState<string[]>([]);
   const [dirPaths, setDirPaths] = useState<string[]>([]);
+  const [dirInput, setDirInput] = useState("");
   const [recursive, setRecursive] = useState(true);
   const [matchedOnly, setMatchedOnly] = useState(true);
   const [textContent, setTextContent] = useState("");
@@ -327,15 +328,34 @@ export default function App() {
     setUploadPaths(Array.isArray(selected) ? selected : [selected]);
   };
 
+  // 合并目录列表：去空、去重、保持已有顺序。
+  const appendDirs = (next: string[]) => {
+    setDirPaths((prev) => {
+      const seen = new Set(prev.map((p) => p.trim()).filter(Boolean));
+      return [...prev, ...next.filter((p) => {
+        const value = p.trim();
+        if (!value || seen.has(value)) return false;
+        seen.add(value);
+        return true;
+      })];
+    });
+  };
+
   const pickDir = async () => {
     const selected = await open({ directory: true, multiple: true });
     if (!selected) return;
-    const next = Array.isArray(selected) ? selected : [selected];
-    // 去掉空值与重复项
-    setDirPaths((prev) => {
-      const seen = new Set(prev);
-      return [...prev, ...next.filter((p) => !seen.has(p) && p.trim() !== "")];
-    });
+    appendDirs(Array.isArray(selected) ? selected : [selected]);
+  };
+
+  // 手动粘贴路径：换行或分号分隔，方便内网用户从文档复制。
+  const addDirInputs = () => {
+    const parts = dirInput
+      .split(/[\r\n;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    appendDirs(parts);
+    setDirInput("");
   };
 
   const doScan = async () => {
@@ -966,7 +986,23 @@ export default function App() {
                             浏览目录…
                           </button>
                         </div>
-                        <small>可一次选择多个目录或不同 Git 仓库，批量扫描并一起评审。</small>
+                        <div className="inline" style={{ marginTop: 8 }}>
+                          <input
+                            value={dirInput}
+                            placeholder={"也可直接粘贴路径，多个用换行或分号分隔，例如 D:\\release\\repo-a"}
+                            onChange={(e) => setDirInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addDirInputs();
+                              }
+                            }}
+                          />
+                          <button className="btn" onClick={addDirInputs} disabled={!dirInput.trim()}>
+                            添加
+                          </button>
+                        </div>
+                        <small>可一次选择或粘贴多个目录/不同 Git 仓库，批量扫描并一起评审。</small>
                       </div>
                       {dirPaths.length > 0 && (
                         <div className="preview-box" style={{ maxHeight: 140 }}>
