@@ -46,55 +46,34 @@ Get-FileHash .\ConfigReviewer-1.0.0-windows-x64-offline.zip -Algorithm SHA256
 
 ## 路线 B：修改源码重新编译
 
+本目录提供**基础便携编译环境** `ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip`（约 598 MB）：已包含源码、离线依赖（npm 缓存 + Cargo vendor）和完整便携工具链（Node 22.23.3、Rust 1.99.0、MSVC x64 cl/link/lib + Windows SDK 10.0.19041.0）。解压即用，**不需要安装 Node、Rust、Visual Studio，不需要管理员权限，也不需要腾出 15GB 空间或安装任何系统组件**。
+
 ### B1. 解压
 
-1. 从主包取出 `ConfigReviewer-1.0.0-source.zip`，解压到**短路径**，例如 `D:\Reviewer`
-   （不要放桌面或含中文/空格的深路径，Rust 编译路径过长会失败）
-2. 解压 `ConfigReviewer-1.0.0-windows-x64-source-offline.zip`（本目录内），把里面的
-   `.offline` 目录和 `.cargo\config.toml` 合并进 `D:\Reviewer`
-   - 如果本目录没有这个依赖包，告知用户：需要它才能离线编译
+把 `ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip` 解压到短路径，例如 `D:\Reviewer`（路径尽量别带中文/空格）。目录内已有完整源码、`tools/` 便携工具链、`.offline/` 离线依赖，以及 `使用说明.md` 和 `AGENTS.md`。
 
-### B2. 检查环境
+（如果目录里只有旧的 `ConfigReviewer-1.0.0-windows-x64-source-offline.zip`，那是没有工具链的源码包，需要上面这个 dev-env-lite 包才能离线编译。）
 
-在 `D:\Reviewer` 执行以下命令，逐项判断：
+### B2. 直接编译
 
-```powershell
-[Environment]::Is64BitOperatingSystem
-(Get-CimInstance Win32_OperatingSystem).BuildNumber    # 需 ≥ 18363
-node -v                                                # 需 22.x
-npm -v
-cargo -v                                               # 需 ≥ 1.80
-rustc -vV                                              # host 须含 x86_64-pc-windows-msvc
-where cl
-Test-Path .offline/cargo-vendor                        # 须 True
-Test-Path .offline/npm-cache                           # 须 True
-Get-PSDrive -PSProvider FileSystem | % { $_.Name + ' ' + [math]::Round($_.Free/1GB,1) + 'GB' }
-```
-
-`cl` 找不到时再查 Visual Studio：
-
-```powershell
-& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-```
-
-**任一项不满足时不要硬编译**，按下节处理。
-
-### B3. 编译
+在 `D:\Reviewer` 执行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 -Test -Run
 ```
 
-- `-Test` 会先跑 TypeScript 检查和 93 项 Rust 回归测试
-- `-Run` 编译成功后自动启动应用
+脚本会自动检测并加载 `scripts/enter-portable-env.ps1`（只设置当前 PowerShell 进程的环境变量，把 PATH/INCLUDE/LIB 指向包内 `tools/`，不修改系统），然后：
+- 运行前端类型检查与全部 Rust 回归测试
+- 离线执行 `npm ci`（用 `.offline/npm-cache`）和 `cargo` 测试/编译（用 `.offline/cargo-vendor`）
+- 编译并启动应用
+
 - 产物：`src-tauri\target\x86_64-pc-windows-msvc\debug\config-reviewer.exe`
-- 要优化版本（体积小、启动快）改用 `-Release`，编译更慢
+- 优化版：追加 `-Release`（编译更慢、体积更小）
+- 也可双击根目录 `2-build-test-run.cmd`
 
-**自己编译不产出安装程序**，只有 exe。要让别人安装，仍用路线 A 的 setup.exe。
+### B3. 改代码后
 
-### B4. 改代码后
-
-改完重新执行 B3 命令即可。修改入口：
+改完重新执行上面的命令即可。修改入口：
 
 | 想改什么 | 看哪里 |
 | --- | --- |
@@ -108,19 +87,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 
 
 改 Rust 结构体时同步改 TypeScript 类型；保留 serde 默认值，避免破坏已有配置。
 
+**自己编译不产出安装程序**，只有 exe。要让别人安装，仍用路线 A 的 setup.exe。
+
 ---
 
 ## 环境不满足时
 
-| 缺什么 | 怎么办 |
+| 情况 | 怎么办 |
 | --- | --- |
-| 缺 `.offline` 依赖包 | 找用户要 `ConfigReviewer-1.0.0-windows-x64-source-offline.zip` |
-| 缺 Node / Rust / MSVC | 需要「完整离线开发包」（含工具链，数 GB），告知用户 |
-| 有内网 npm/Cargo 镜像 | 可改用 `-Online` 参数跳过离线依赖：`build-and-run.ps1 -Test -Run -Online` |
-| WebView2 缺失 | 运行路线 A 的 setup.exe 会一并安装，或单独装 WebView2 Runtime |
-| 磁盘不足 15 GB | 清理后重试，或换盘符 |
+| 缺工具链（没有 Node/Rust/MSVC 或不想装） | 用本目录的 `ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip`，解压即编译 |
+| 只拿到源码和 `.offline`、没有工具链 | 找用户要 dev-env-lite 便携工具链包（放在源码同一目录解压合并） |
+| 缺 `.offline` 依赖 | 用 dev-env-lite 包（已含 `.offline`），或在有依赖的 `source-offline` 包中取 |
+| WebView2 缺失 | 运行路线 A 的 setup.exe 会一并安装 WebView2，或单独装 WebView2 Runtime |
+| 有内网 npm/Cargo 镜像 | 可用 `-Online` 参数跳过离线依赖：`build-and-run.ps1 -Test -Run -Online` |
 
-不要尝试联网下载工具链——内网无外网。
+不要在无外网环境尝试下载工具链；dev-env-lite 包已自带全部所需工具。
 
 ## 安全约束
 
@@ -136,7 +117,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 
 | --- | --- |
 | `ConfigReviewer-1.0.0-windows-x64-offline.zip` | 主交付包：安装程序 + 免安装 exe + 源码 + 说明书 |
 | `...zip.sha256.txt` | 主包校验值 |
-| `ConfigReviewer-1.0.0-windows-x64-source-offline.zip` | 源码 + 离线依赖（路线 B 必需） |
+| `ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip` | **基础便携编译环境**（源码 + 离线依赖 + Node/Rust/MSVC 工具链，路线 B 推荐） |
+| `ConfigReviewer-1.0.0-windows-x64-source-offline.zip` | 旧版源码 + 离线依赖（无工具链） |
 | `README.txt` | 人工阅读的部署说明 |
 | `环境核查-prompt.md` | 环境检查清单（可单独发给其他 agent） |
 

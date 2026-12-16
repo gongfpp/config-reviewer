@@ -18,14 +18,18 @@
 
 2. ConfigReviewer-1.0.0-windows-x64-offline.zip.sha256.txt
    整包校验值，进内网后先核对。
+   以及 ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip.sha256.txt（dev-env-lite 校验值）。
 
 3. 环境核查-prompt.md
    丢给内网 agent 或自己照做，检查本机能否编译。
 
-4. ConfigReviewer-1.0.0-windows-x64-source-offline.zip（173 MB）
-   源码 + 离线依赖包（.offline：npm 缓存 + Cargo vendor）。
-   要在内网自己编译才需要；只安装使用则不需要。
-   已在 CI 用空 Cargo 缓存验证过离线编译成功。
+4. ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip（598 MB）【推荐】
+   基础便携编译环境：完整源码 + 离线依赖（.offline）+ 便携工具链
+   （Node 22.23.3、Rust 1.99.0、MSVC x64 cl/link/lib + Windows SDK 10.0.19041.0）。
+   解压即用，免安装、不需要管理员权限。已通过真实离线编译与测试验证。
+
+5. ConfigReviewer-1.0.0-windows-x64-source-offline.zip（173 MB，旧）
+   只有源码 + 离线依赖，不含工具链；需另配工具链或使用上面的 lite 包。
 
 
 两条路线
@@ -37,16 +41,16 @@
   4. 启动后到「模型与运行」填网关地址、模型名、API Key
   WebView2 已内置在安装程序里，无需联网。
 
-路线 B：内网自己编译（要改代码）
-  1. 拷入离线 ZIP
-  2. 校验 SHA256
-  3. 解压后，从 ConfigReviewer-1.0.0-source.zip 取出源码，
-     解压到短路径（如 D:\Reviewer）
-  4. 把离线依赖包解压到同一目录（会生成 .offline 目录）
-  5. 先跑环境核查（见 环境核查-prompt.md）
-  6. 全部通过后，在源码根目录执行：
+路线 B：内网自己编译（要改代码）——用 dev-env-lite 基础便携环境
+  1. 把 ConfigReviewer-1.0.0-windows-x64-dev-env-lite.zip 拷进内网并校验 SHA256
+  2. 直接解压到短路径，如 D:\Reviewer（无需安装 Node/Rust/VS，无需管理员权限，
+     也不需要腾出 15GB 空间）
+  3. 在 D:\Reviewer 运行：
        powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 -Test -Run
+     或双击 2-build-test-run.cmd
      产物：src-tauri\target\x86_64-pc-windows-msvc\debug\config-reviewer.exe
+
+  不需要先跑环境核查；包内工具链会由脚本自动加载。
 
   注意：自己编译只产出 exe，不产出安装程序。
        要让别人安装，仍用路线 A 的 setup.exe。
@@ -62,16 +66,13 @@
 
 编译前需要什么
 --------------
-  系统      Windows 10 22H2 x64 或更新（Build ≥ 18363）
-  Node.js   22.x
-  Rust      1.80+，target 必须支持 x86_64-pc-windows-msvc
-  MSVC      Visual Studio 2022 C++ Build Tools + Windows SDK
-  WebView2  Runtime（运行 exe 需要，Win10 22H2 通常已预装）
-  磁盘      源码盘可用 ≥ 15 GB
-  依赖      .offline\cargo-vendor 和 .offline\npm-cache
-
-缺工具链：需要完整离线开发包（含 Node/Rust/MSVC/WebView2，数 GB）。
-缺 .offline：解压本目录的 ConfigReviewer-1.0.0-windows-x64-source-offline.zip 到源码根目录。
+用 dev-env-lite 便携包，解压即编译，包内已带：
+  Node.js 22.23.3
+  Rust 1.99.0（x86_64-pc-windows-msvc，含 rustc/cargo/标准库）
+  MSVC x64 编译器与 Windows SDK 10.0.19041.0（cl/link/lib、头文件和库）
+  离线依赖（.offline/cargo-vendor、.offline/npm-cache）
+不需要安装 Node、Rust 或 Visual Studio，也不需要管理员权限。
+运行编译出的 exe 需要 WebView2 Runtime；目标机没有时用主包 setup.exe 安装即可。
 
 
 已知限制

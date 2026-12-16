@@ -21,7 +21,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1 
 
 这会：
 - 自动加载包内 Node/Rust/MSVC 环境（`scripts/enter-portable-env.ps1`），不装任何东西
-- 执行前端类型检查、Rust 93 项回归测试
+- 执行前端类型检查与全部 Rust 回归测试
 - 离线编译并启动应用
 - 产物：`src-tauri\target\x86_64-pc-windows-msvc\debug\config-reviewer.exe`
 
