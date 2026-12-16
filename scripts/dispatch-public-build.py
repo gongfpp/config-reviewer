@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 REPO = 'gongfpp/config-reviewer-builds'
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument('--workflow', default='windows.yml', choices=['windows.yml', 'source-kit.yml', 'development-kit.yml'])
+parser.add_argument('--workflow', default='windows.yml', choices=['windows.yml', 'source-kit.yml', 'development-kit.yml', 'dev-env-lite.yml'])
 parser.add_argument('--tools-run', help='Verified public tool-preparation workflow run ID')
 options = parser.parse_args()
 

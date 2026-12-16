@@ -1,10 +1,13 @@
-﻿# Windows PowerShell 5.1 / PowerShell 7；只构建应用，不生成安装包。
+# Windows PowerShell 5.1 / PowerShell 7；只构建应用，不生成安装包。
 [CmdletBinding()]
 param([switch]$Release, [switch]$Run, [switch]$Test, [switch]$Online)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-if (Test-Path (Join-Path $root 'tools/TOOLS-INFO.json')) {
+if (Test-Path (Join-Path $root 'tools/msvc/bin/cl.exe')) {
+  # Lite kit: portable Node + Rust + MSVC/SDK, no installation required.
+  . "$PSScriptRoot/enter-portable-env.ps1"
+} elseif (Test-Path (Join-Path $root 'tools/TOOLS-INFO.json')) {
   . "$PSScriptRoot/enter-dev-environment.ps1"
 }
 foreach ($tool in @('node','npm','cargo','rustc')) {
